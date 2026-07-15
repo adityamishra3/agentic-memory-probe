@@ -13,6 +13,8 @@ uv run python scripts/generate_memoryarena_configs.py
 for memory_system_name in raw_cosine raw_bm25 extracted_cosine extracted_bm25 summarized_cosine summarized_bm25; do
   for task in shopping search; do
     uv run python -c "
+import sys
+sys.path.insert(0, 'third_party/MemoryArena')
 from src.adapters.register import register_grid_systems
 from src.runner import run_grid_config
 register_grid_systems()
