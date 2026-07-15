@@ -1,0 +1,20 @@
+agent:
+  model_name: gpt-5-mini
+  backend: openai
+  api_key_env: OPENAI_API_KEY
+retrieval_top_k: 5
+seed: 42
+tasks:
+  - name: shopping
+    env_name: webshop
+    task_category: all
+    task_file_limit: -1
+  - name: search
+    env_name: browsecomp-plus
+    # NOTE: the real MemoryArena run_search.py requires task_specific.query_ids
+    # to be a concrete list of query ids present in the ground-truth file
+    # (env/env_systems/web_search_env/data/browsecomp_plus_decrypted.jsonl) --
+    # it does not understand the sentinel "all". This grid generator emits
+    # "all" as a placeholder; a later task must resolve it to the actual id
+    # list before `run_search.py` can execute against these configs.
+    query_ids: all

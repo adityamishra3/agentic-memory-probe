@@ -1,0 +1,3 @@
+write_strategy: raw
+retrieval_method: cosine
+memory_system_name: raw_cosine
