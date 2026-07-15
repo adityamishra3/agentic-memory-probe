@@ -1,0 +1,37 @@
+"""Launcher for the MemoryArena memory server with the 6 grid systems registered.
+
+Running `python third_party/MemoryArena/memory/server.py` directly starts a
+FastAPI process whose module-level `MEMORY_FACTORIES` dict never gets
+patched with the 6 grid memory-system names (raw_cosine, raw_bm25,
+extracted_cosine, extracted_bm25, summarized_cosine, summarized_bm25) --
+`register_grid_systems()` (src/adapters/register.py) only has an effect on
+the process it's called in, and run_shopping.py/run_search.py talk to the
+memory server over HTTP as a *separate* OS process. If that separate
+process's MEMORY_FACTORIES was never patched, every /memory/initialize
+request for a grid system name 400s with "Unsupported memory_system".
+
+This script must be used instead of running memory/server.py directly:
+it registers the grid systems in-process, then starts the exact same
+FastAPI `app` via uvicorn with the exact same host/port/settings as
+memory/server.py's own `if __name__ == "__main__":` block, so behavior is
+otherwise identical to running server.py directly.
+"""
+
+import sys
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MEMORYARENA_ROOT = REPO_ROOT / "third_party" / "MemoryArena"
+
+sys.path.insert(0, str(MEMORYARENA_ROOT))
+sys.path.insert(0, str(REPO_ROOT))
+
+from src.adapters.register import register_grid_systems  # noqa: E402
+
+register_grid_systems()
+
+import uvicorn  # noqa: E402
+from memory.server import app  # noqa: E402
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)

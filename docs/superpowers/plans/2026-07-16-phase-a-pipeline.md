@@ -1202,8 +1202,12 @@ export PATH="$JAVA_HOME/bin:$PATH"
 ```bash
 # Terminal 1
 cd third_party/MemoryArena && python env/env_server.py
-# Terminal 2
-cd third_party/MemoryArena && python memory/server.py
+# Terminal 2 — use the launcher below, NOT `python memory/server.py` directly:
+# register_grid_systems() must run inside the same OS process that serves
+# HTTP requests (MEMORY_FACTORIES is a module-level dict in that process),
+# so `python memory/server.py` on its own never learns about the 6 grid
+# memory_system_name values and every /memory/initialize call for them 400s.
+bash scripts/run_memory_server.sh
 # Terminal 3 — after Tasks 1-11 are committed
 bash scripts/run_all.sh
 ```

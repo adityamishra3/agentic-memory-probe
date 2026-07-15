@@ -4,6 +4,12 @@
 #
 # NOT exercised by the test suite -- requires live MemoryArena servers, API
 # keys, and downloaded datasets set up manually as part of Task 12.
+#
+# IMPORTANT: the memory server this script's grid runs talk to over HTTP
+# must already be running via `scripts/run_memory_server.sh` (NOT
+# `python memory/server.py` directly) -- only that launcher calls
+# register_grid_systems() inside the server's own OS process, which is
+# required for the 6 grid memory_system_name values below to be recognized.
 set -euo pipefail
 
 SEED=42
