@@ -1,1 +1,7 @@
 Task 1: complete (commits 28c0047..4f6034d, review clean)
+Task 2: complete (commits 4f6034d..17feaeb, review clean, minor: stray scaffolding files noted)
+Task 6: complete (commits 17feaeb..bccd3f8, review clean, executed before Task 3 due to dependency)
+Task 3: complete (commits bccd3f8..b28bbfe, fixed add_batch to use get_embeddings_batch + added keyless tests, review clean)
+Task 4: complete (commits b28bbfe..9ab3946, review clean)
+Task 5: complete (commits 9ab3946..6a9720e, review clean, prompt verbatim-ness verified char-for-char)
+Task 7: complete (commits 6a9720e..bfbf3e7, review clean)

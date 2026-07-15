@@ -7,6 +7,13 @@ inside `third_party/MemoryArena/`.
 i.e. `memory.server` must be able to resolve its own transitive imports)
 before `register_grid_systems()` is called, since it imports
 `memory.server` lazily inside the function body.
+
+NOTE: importing the real `memory.server` currently requires these packages
+that are NOT installed in this venv: dotenv, mirix, mem0ai, letta-client,
+tiktoken, torch, faiss-cpu, semantic_text_splitter, langchain-core,
+langchain-openai, langchain-graph-retriever, zep_cloud. Until they're
+installed, tests exercise this module against a stubbed `memory.server`
+(see tests/adapters/test_register.py).
 """
 
 from src.adapters.pluggable_memory_system import PluggableMemorySystem
