@@ -65,8 +65,6 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
     if task == "shopping":
         entrypoint = "run_shopping.py"
         config_dir = "web_shopping_configs"
-        summary_name = "summary.json"
-        ma_output_dir = f"results/shopping/{memory_system_name}"
     elif task == "search":
         entrypoint = "run_search.py"
         config_dir = "web_search_configs"
@@ -86,8 +84,33 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
         check=True,
     )
 
-    shutil.copy(
-        MEMORYARENA_ROOT / ma_output_dir / summary_name,
-        run_dir / "raw_output.json",
-    )
+    if task == "shopping":
+        # run_shopping.py's real artifact path is
+        # output_dir / <task_category> / <run_tag> / summary.json, where
+        # task_category is an HF product category (e.g. "baking") and run_tag
+        # is built from model/mode/memory_system_name (e.g.
+        # "gpt-4-full-raw_cosine") -- see build_run_tag()/ensure_output_dirs()
+        # in third_party/MemoryArena/run_shopping.py (~lines 351-369). Neither
+        # value is known to us ahead of time (our generated configs set
+        # task_specific.task_category: "all", so run_shopping.py iterates
+        # every category and writes one summary.json per category directory),
+        # so we cannot hardcode the path here. When more than one category
+        # runs, run_shopping.py additionally writes a cross-category
+        # aggregate at output_dir / <run_tag> / summary_all.json (one level
+        # up from the per-category summaries) -- prefer that when present.
+        shopping_output_root = MEMORYARENA_ROOT / f"results/shopping/{memory_system_name}"
+        summary_all_candidates = sorted(shopping_output_root.glob("*/summary_all.json"))
+        if summary_all_candidates:
+            source_path = summary_all_candidates[0]
+        else:
+            per_category_summaries = sorted(shopping_output_root.rglob("summary.json"))
+            if not per_category_summaries:
+                raise FileNotFoundError(
+                    f"No summary.json or summary_all.json found under {shopping_output_root}"
+                )
+            source_path = per_category_summaries[0]
+    else:
+        source_path = MEMORYARENA_ROOT / ma_output_dir / summary_name
+
+    shutil.copy(source_path, run_dir / "raw_output.json")
     return run_dir
