@@ -3,10 +3,7 @@ Simple in-memory vector store with embedding-based retrieval.
 All three memory strategies write to and read from this same store.
 
 Ported from docs/memory-probe-main/memory_store.py, wired to
-src.llm_client.get_embedding. Note: the source file's `add_batch` used a
-`get_embeddings_batch` helper that does not exist in src/llm_client.py
-(Task 6's ported client only exposes `get_embedding`); add_batch here
-calls `get_embedding` once per content item instead.
+src.llm_client.get_embedding / get_embeddings_batch.
 """
 
 import uuid
@@ -15,7 +12,7 @@ import os
 import numpy as np
 from dataclasses import dataclass, field
 from typing import List, Optional, Dict, Any
-from src.llm_client import get_embedding
+from src.llm_client import get_embedding, get_embeddings_batch
 
 
 @dataclass
@@ -74,19 +71,15 @@ class MemoryStore:
         return entry_id
 
     def add_batch(self, contents: List[str], **shared_kwargs) -> List[str]:
-        """Add multiple entries at once.
-
-        The upstream source batched the embedding calls via a
-        `get_embeddings_batch` helper; src.llm_client only exposes
-        `get_embedding`, so entries are embedded one at a time here.
-        """
+        """Add multiple entries at once, embedding them in a single batched call."""
         ids = []
-        for content in contents:
+        embeddings = get_embeddings_batch(contents)
+        for content, embedding in zip(contents, embeddings):
             entry_id = str(uuid.uuid4())[:8]
             entry = MemoryEntry(
                 id=entry_id,
                 content=content,
-                embedding=get_embedding(content),
+                embedding=embedding,
                 metadata=shared_kwargs.get("metadata", {}),
                 source_session=shared_kwargs.get("source_session"),
                 source_turns=shared_kwargs.get("source_turns"),
