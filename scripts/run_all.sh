@@ -14,16 +14,27 @@ set -euo pipefail
 
 SEED=42
 
+# MEMORYARENA_PYTHON must point at third_party/MemoryArena/.memoryarena-venv's
+# interpreter (Task 12 Step 1) -- run_grid_config shells out to
+# run_shopping.py/run_search.py, which need MemoryArena's own heavy
+# dependency stack (torch, spacy, pyserini, ...), not this project's
+# lightweight uv env. See src/runner.py's MEMORYARENA_PYTHON.
+export MEMORYARENA_PYTHON="${MEMORYARENA_PYTHON:-third_party/MemoryArena/.memoryarena-venv/Scripts/python.exe}"
+
+# NOTE: register_grid_systems() is deliberately NOT called here. It must run
+# inside the memory server's own long-lived OS process (started separately
+# via scripts/run_memory_server.sh, Terminal 2) since MEMORY_FACTORIES is a
+# module-level dict in that process's memory -- calling it in this runner's
+# own short-lived process would be a no-op for the server, and would also
+# crash here anyway, since importing memory.server requires MemoryArena's
+# heavy deps that this project's own uv env doesn't have.
+
 uv run python scripts/generate_memoryarena_configs.py
 
 for memory_system_name in raw_cosine raw_bm25 extracted_cosine extracted_bm25 summarized_cosine summarized_bm25; do
   for task in shopping search; do
     uv run python -c "
-import sys
-sys.path.insert(0, 'third_party/MemoryArena')
-from src.adapters.register import register_grid_systems
 from src.runner import run_grid_config
-register_grid_systems()
 run_grid_config('$task', '$memory_system_name', seed=$SEED)
 "
   done

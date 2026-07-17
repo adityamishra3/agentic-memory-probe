@@ -3,17 +3,28 @@ Registration shim: patches 6 grid memory-system names into MemoryArena's
 `MEMORY_FACTORIES` dict at runtime, without forking/modifying any file
 inside `third_party/MemoryArena/`.
 
-`third_party/MemoryArena` must already be on `sys.path` (and importable,
-i.e. `memory.server` must be able to resolve its own transitive imports)
-before `register_grid_systems()` is called, since it imports
-`memory.server` lazily inside the function body.
+Two sys.path entries are required before `register_grid_systems()` is
+called, since it imports `memory.server` lazily inside the function body:
 
-NOTE: importing the real `memory.server` currently requires these packages
-that are NOT installed in this venv: dotenv, mirix, mem0ai, letta-client,
-tiktoken, torch, faiss-cpu, semantic_text_splitter, langchain-core,
-langchain-openai, langchain-graph-retriever, zep_cloud. Until they're
-installed, tests exercise this module against a stubbed `memory.server`
-(see tests/adapters/test_register.py).
+  1. `third_party/MemoryArena` -- makes `memory` importable as a package,
+     so `from memory.server import ...` resolves at all.
+  2. `third_party/MemoryArena/memory` -- `memory/server.py` itself does
+     `from memory_systems import (...)`, an ABSOLUTE, non-package-relative
+     import, so `memory_systems` must also resolve as a top-level module.
+     Without this second path entry, step 1 succeeds but importing
+     `memory.server` fails with `ModuleNotFoundError: No module named
+     'memory_systems'`. See scripts/serve_memory.py for a launcher that
+     sets both correctly.
+
+NOTE: importing the real `memory.server` requires MemoryArena's own heavy
+dependency stack (dotenv, mirix, mem0ai, letta-client, torch, faiss-cpu,
+langchain-*, etc.) -- see Task 12's `.memoryarena-venv` setup. This project's
+own lightweight `uv` environment does NOT have these; use
+`third_party/MemoryArena/.memoryarena-venv/Scripts/python.exe` (or set
+`MEMORYARENA_PYTHON`) to run anything that actually imports `memory.server`
+for real. Tests exercise this module against a stubbed `memory.server`
+instead (see tests/adapters/test_register.py), so they pass in either
+environment.
 """
 
 from src.adapters.pluggable_memory_system import PluggableMemorySystem

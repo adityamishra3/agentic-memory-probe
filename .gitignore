@@ -4,4 +4,9 @@ __pycache__/
 results/
 third_party/MemoryArena/data/
 third_party/MemoryArena/.verify-venv/
+third_party/MemoryArena/.memoryarena-venv/
+third_party/MemoryArena/env/env_systems/web_search_env/embeddings/
+third_party/MemoryArena/env/env_systems/web_search_env/data/
+third_party/MemoryArena/env/data/
+third_party/MemoryArena/topics-qrels/
 .env

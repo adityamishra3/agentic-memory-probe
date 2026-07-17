@@ -13,12 +13,21 @@ that are set up manually as part of Task 12. Only make_run_dir and
 snapshot_run_metadata have committed tests.
 """
 
+import os
 import shutil
 import subprocess
 import time
 from pathlib import Path
 
 MEMORYARENA_ROOT = Path("third_party/MemoryArena")
+
+# MemoryArena's own dependency stack (torch, spacy, pyserini, mirix, ...) is
+# incompatible with this project's lightweight uv environment and must live
+# in a separate interpreter (see Task 12: third_party/MemoryArena/.memoryarena-venv).
+# A bare "python" here would resolve to whatever's first on PATH at call
+# time -- silently wrong if that happens to be this project's own env, which
+# lacks those dependencies entirely. Override via MEMORYARENA_PYTHON.
+MEMORYARENA_PYTHON = os.environ.get("MEMORYARENA_PYTHON", "python")
 
 
 def make_run_dir(run_id: str) -> Path:
@@ -75,7 +84,7 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
 
     subprocess.run(
         [
-            "python",
+            MEMORYARENA_PYTHON,
             entrypoint,
             "--config",
             f"configs/{config_dir}/{memory_system_name}.json",

@@ -1176,26 +1176,84 @@ This task has no automated test — it is external infrastructure MemoryArena
 requires that no amount of our code can substitute for. Do NOT skip it: Tasks
 9-11 will fail at runtime without it.
 
-- [ ] **Step 1: Install MemoryArena's own dependencies**
+- [x] **Step 1: Install MemoryArena's own dependencies** (done — see notes)
+
+MemoryArena's pinned requirements (`memory/requirements.txt`, torch/mirix/mem0ai/
+letta-client/faiss-cpu/langchain stack, and `env/env_systems/web_shopping_env/
+requirements-shopping.txt`, torch==1.11.0/spacy==3.3.0/pydantic==2.5.3/etc.)
+predate Python 3.11 and pydantic v2 and cannot install as pinned. What actually
+worked, in a **separate venv scoped to MemoryArena** (not the project's own
+`uv` env, to avoid polluting it with torch/mirix/etc.):
 
 ```bash
 cd third_party/MemoryArena
-pip install -r memory/requirements.txt
-pip install -r env/env_systems/web_shopping_env/requirements-shopping.txt
-python -m spacy download en_core_web_lg
+# Python 3.10 required — torch==1.11.0 has no wheel for 3.11+. uv already
+# manages a 3.10 interpreter for this project; reuse it:
+"$(uv python find 3.10)" -m venv .memoryarena-venv
+uv pip install -r memory/requirements.txt --python ./.memoryarena-venv/Scripts/python.exe
+
+# requirements-shopping.txt's spacy==3.3.0 conflicts with pydantic==2.5.3
+# (spacy 3.3 needs pydantic<1.9; fastapi 0.109.0 needs pydantic>=2). Relax
+# spacy to >=3.7.0 (supports pydantic v2, same en_core_web_lg model works)
+# and pydantic to >=2.5.3,<3.0.0, then install with uv's resolver (pip's
+# backtracking resolver can churn for 10+ minutes on this conflict set —
+# uv resolves it in seconds):
+sed 's/^spacy==3.3.0$/spacy>=3.7.0/; s/^pydantic==2.5.3$/pydantic>=2.5.3,<3.0.0/' \
+  env/env_systems/web_shopping_env/requirements-shopping.txt > /tmp/requirements-shopping-relaxed.txt
+uv pip install -r /tmp/requirements-shopping-relaxed.txt --python ./.memoryarena-venv/Scripts/python.exe
+
+# transformers is unpinned in requirements-shopping.txt, so pip/uv resolves
+# the newest release (5.x), which requires torch>=2.4 and disables torch
+# integration against the pinned torch==1.11.0 — breaks pyserini's
+# AnceEncoder (NameError: name 'torch' is not defined). Pin to pyserini
+# 0.17.0's actual era:
+uv pip install "transformers>=4.6.0,<4.31" --python ./.memoryarena-venv/Scripts/python.exe
+
+./.memoryarena-venv/Scripts/python.exe -m spacy download en_core_web_lg
 ```
 
-- [ ] **Step 2: Download the WebShop product database** (per `docs/MemoryArena-main/setup_web_shopping.md`) into `third_party/MemoryArena/data/shopping/` from `https://huggingface.co/datasets/ai-hyz/MemoryArena-product-db`.
+`.memoryarena-venv/` is git-ignored. Verified end-to-end: `memory.memory_systems`
+imports cleanly (amem/lightmem/zep gracefully report "not found", harmless —
+not used by the grid), and a real Lucene search against the downloaded product
+index (Step 2) returns results.
 
-- [ ] **Step 3: Decrypt and download BrowseComp-Plus data** (per `docs/MemoryArena-main/setup_web_search_env.md`), placing files under `third_party/MemoryArena/env/data/` and FAISS indexes under `third_party/MemoryArena/env/embeddings/`.
+- [x] **Step 2: Download the WebShop product database** (done) into
+  `third_party/MemoryArena/data/shopping/` from
+  `https://huggingface.co/datasets/ai-hyz/MemoryArena-product-db` (public,
+  no auth required — confirmed via `HfApi().dataset_info(...).gated == False`).
+  135 files, 13GB, via `huggingface_hub.snapshot_download`. Verified against
+  a live Lucene query.
 
-- [ ] **Step 4: Set required env vars**
+- [x] **Step 3: Decrypt and download BrowseComp-Plus data** (done). Both
+  `Tevatron/browsecomp-plus` and `Tevatron/browsecomp-plus-corpus` are public
+  (no auth required). Ran `decrypt_dataset.py` (creates its own
+  `topics-qrels/` output dir first — the script does not create it) → 830
+  decrypted queries in `data/browsecomp_plus_decrypted.jsonl` +
+  `topics-qrels/queries.tsv`; exported the corpus (100,195 docs, 3.3GB) to
+  `env/data/corpus.jsonl`; downloaded the pre-built FAISS shards + query
+  answers from `joanna690/websearch-embeddings` into
+  `env/env_systems/web_search_env/embeddings/`, and copied
+  `browsecomp_all_jsons.jsonl` into `env/env_systems/web_search_env/data/`
+  per the doc's Section 7. All git-ignored.
 
-```bash
-export OPENAI_API_KEY=<key>
-export JAVA_HOME=/path/to/jdk21
-export PATH="$JAVA_HOME/bin:$PATH"
-```
+- [x] **Step 4a: JAVA_HOME** (done) — a system `java` on PATH is not
+  sufficient; `pyserini`'s `jnius` bridge requires `JAVA_HOME` set explicitly
+  to the JDK's install root (not the `javapath` shim dir). JDK 25 (not the
+  doc's JDK 21) is installed at `C:\Program Files\Java\jdk-25.0.2` and works
+  fine for pyserini/Lucene — verified with a real search against the
+  downloaded index:
+  ```bash
+  export JAVA_HOME="C:\Program Files\Java\jdk-25.0.2"
+  export PATH="$JAVA_HOME/bin:$PATH"
+  ```
+
+- [ ] **Step 4b: OPENAI_API_KEY** — **blocked, requires the user's own key.**
+  None of the agent/embedding/LLM-judge calls in `run_shopping.py`/
+  `run_search.py`/our `src/llm_client.py` can run without this. Set it in
+  your own shell before Step 5:
+  ```bash
+  export OPENAI_API_KEY=<your key>
+  ```
 
 - [ ] **Step 5: Start the environment and memory servers in separate terminals, then smoke-test one config**
 

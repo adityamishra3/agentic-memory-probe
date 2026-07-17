@@ -23,6 +23,11 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MEMORYARENA_ROOT = REPO_ROOT / "third_party" / "MemoryArena"
 
+# memory/server.py does `from memory_systems import (...)` -- an absolute,
+# non-package-relative import -- so third_party/MemoryArena/memory itself
+# must also be on sys.path, not just its parent (which only makes `memory`
+# importable as a package for the `from memory.server import ...` below).
+sys.path.insert(0, str(MEMORYARENA_ROOT / "memory"))
 sys.path.insert(0, str(MEMORYARENA_ROOT))
 sys.path.insert(0, str(REPO_ROOT))
 
