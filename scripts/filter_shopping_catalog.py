@@ -5,10 +5,16 @@ third_party/MemoryArena/env/env_systems/web_shopping_env/runtime/service/
 launch_lite.py hardcodes `"num_products": None` (loads the ENTIRE 1.18M-item,
 5.4GB items_shuffle.json on every /create call, taking 2+ hours and causing
 severe swap thrashing on a 15GB-RAM machine) -- there is no config knob to
-change this. It DOES, however, honor a MEMORYARENA_WEBSHOP_ITEMS_FILE env var
-(see launch_lite.py's `create()`) that overrides which file gets loaded, so
-pointing that at a smaller, pre-filtered file avoids the problem entirely
-without touching vendored code.
+change this. It also does NOT reliably honor a MEMORYARENA_WEBSHOP_ITEMS_FILE
+env var override: run_shopping.py itself (line ~410) unconditionally
+hardcodes that same env var back to the DEFAULT unfiltered path in the
+env_overrides dict it passes when launching the upstream launch_lite
+subprocess -- so setting it in .env gets silently clobbered the moment the
+real pipeline runs (only works for standalone/direct WebAgentTextEnv tests
+that don't go through run_shopping.py). The fix that actually works: replace
+the file at the DEFAULT path itself. The original full catalog is preserved
+as items_shuffle_full_1181436.json (git-ignored, same as all of data/) for
+reference or if this filter is ever re-run.
 
 Correctness constraint: Phase A's 150 test tasks (all 5 categories: baking,
 beauty, electronics, grocery, home -- see the cached HF arrow file) embed
@@ -27,6 +33,10 @@ literal distractor list, which is not recoverable from the task data alone.
 Usage:
     third_party/MemoryArena/.memoryarena-venv/Scripts/python.exe \\
         scripts/filter_shopping_catalog.py
+    # then, to actually take effect (the env var alone does NOT):
+    cd third_party/MemoryArena/data/shopping
+    mv items_shuffle.json items_shuffle_full_1181436.json   # if not already done
+    cp items_shuffle_filtered.json items_shuffle.json
 """
 
 import json
@@ -39,8 +49,16 @@ import pyarrow as pa
 import pyarrow.ipc as ipc
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-ITEMS_PATH = REPO_ROOT / "third_party/MemoryArena/data/shopping/items_shuffle.json"
-OUTPUT_PATH = REPO_ROOT / "third_party/MemoryArena/data/shopping/items_shuffle_filtered.json"
+SHOPPING_DATA_DIR = REPO_ROOT / "third_party/MemoryArena/data/shopping"
+# The original, full 1.18M-item catalog -- read from the renamed backup if
+# the swap described above has already happened, otherwise the file still
+# at its original name.
+ITEMS_PATH = (
+    SHOPPING_DATA_DIR / "items_shuffle_full_1181436.json"
+    if (SHOPPING_DATA_DIR / "items_shuffle_full_1181436.json").exists()
+    else SHOPPING_DATA_DIR / "items_shuffle.json"
+)
+OUTPUT_PATH = SHOPPING_DATA_DIR / "items_shuffle_filtered.json"
 ARROW_PATH = (
     Path.home()
     / ".cache/huggingface/datasets/ZexueHe___memoryarena/bundled_shopping/0.0.0"

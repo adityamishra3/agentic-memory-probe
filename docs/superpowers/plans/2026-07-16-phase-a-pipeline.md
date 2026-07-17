@@ -1279,8 +1279,7 @@ crashes above.
 - [x] **Step 4c: shopping catalog size** (done) — `launch_lite.py` hardcodes
   `"num_products": None`, loading the ENTIRE 1.18M-item, 5.4GB
   `items_shuffle.json` on every `/create` call. On a 15GB-RAM machine this
-  took 2+ hours and caused severe swap thrashing before it was killed. It
-  does honor a `MEMORYARENA_WEBSHOP_ITEMS_FILE` env var override, so
+  took 2+ hours and caused severe swap thrashing before it was killed.
   `scripts/filter_shopping_catalog.py` builds a smaller, still-correct
   substitute: every one of the 150 Phase A test tasks' 694 real
   `target_asin` ground-truth answers (guaranteed present, at their real
@@ -1288,13 +1287,28 @@ crashes above.
   coverage (the pre-built `indexes-full` Lucene index is used unmodified;
   hits for ASINs outside the filtered set are silently dropped by
   `engine.py`'s own `if asin in product_item_dict` check — not a crash).
-  Result: 466.8MB instead of 5.4GB, verified end-to-end
-  (`WebAgentTextEnv(...).reset()`) at **37 seconds** instead of 2+ hours.
+
+  **The `MEMORYARENA_WEBSHOP_ITEMS_FILE` env var does NOT reliably work as
+  an override** — `run_shopping.py` (~line 410) unconditionally hardcodes
+  that same env var back to the default unfiltered path in the
+  `env_overrides` dict it passes when launching the `launch_lite`
+  subprocess, silently clobbering any `.env` setting the moment the real
+  pipeline runs (it only appeared to work in isolated
+  `WebAgentTextEnv(...)` tests that bypass `run_shopping.py` entirely).
+  The fix that actually takes effect: replace the file at the *default*
+  path. This is a data swap, not a vendored-source edit — `data/` is
+  git-ignored, downloaded content, distinct from the untouched source tree
+  `PROVENANCE.md` covers.
   ```bash
   third_party/MemoryArena/.memoryarena-venv/Scripts/python.exe scripts/filter_shopping_catalog.py
-  # then add to .env:
-  echo 'MEMORYARENA_WEBSHOP_ITEMS_FILE=<repo>/third_party/MemoryArena/data/shopping/items_shuffle_filtered.json' >> .env
+  cd third_party/MemoryArena/data/shopping
+  mv items_shuffle.json items_shuffle_full_1181436.json   # keep the original
+  cp items_shuffle_filtered.json items_shuffle.json       # this is the path run_shopping.py actually reads
   ```
+  Result: 466.8MB instead of 5.4GB at the default path. Verified end-to-end
+  with the exact flags `run_shopping.py` uses
+  (`WebAgentTextEnv(..., limit_goals=-1).reset()`) at **33.6 seconds**
+  instead of 2+ hours, no env var required.
 
 - [ ] **Step 5: Start the environment and memory servers in separate terminals, then smoke-test one config**
 
