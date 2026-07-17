@@ -31,8 +31,15 @@ export MEMORYARENA_PYTHON="${MEMORYARENA_PYTHON:-third_party/MemoryArena/.memory
 
 uv run python scripts/generate_memoryarena_configs.py
 
-for memory_system_name in raw_cosine raw_bm25 extracted_cosine extracted_bm25 summarized_cosine summarized_bm25; do
-  for task in shopping search; do
+# Override which memory systems / task types run via env vars, e.g. to scope
+# a comparative pass to a subset of the grid without touching this script:
+#   MEMORYARENA_GRID_SYSTEMS="raw_bm25 extracted_cosine" MEMORYARENA_GRID_TASKS="shopping" bash scripts/run_all.sh
+# Defaults preserve the full 6-system x 2-task grid.
+GRID_SYSTEMS="${MEMORYARENA_GRID_SYSTEMS:-raw_cosine raw_bm25 extracted_cosine extracted_bm25 summarized_cosine summarized_bm25}"
+GRID_TASKS="${MEMORYARENA_GRID_TASKS:-shopping search}"
+
+for memory_system_name in $GRID_SYSTEMS; do
+  for task in $GRID_TASKS; do
     uv run python -c "
 from src.runner import run_grid_config
 run_grid_config('$task', '$memory_system_name', seed=$SEED)
