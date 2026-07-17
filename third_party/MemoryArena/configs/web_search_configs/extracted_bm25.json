@@ -10,11 +10,11 @@
   "memory": {
     "use_step_memory": false,
     "memory_system_name": "extracted_bm25",
-    "memory_url": "http://0.0.0.0:8000",
+    "memory_url": "http://127.0.0.1:8000",
     "no_memory": false
   },
   "env": {
-    "env_server_url": "http://0.0.0.0:8001",
+    "env_server_url": "http://127.0.0.1:8001",
     "script_path": null,
     "timeout": 3000,
     "index_path": "env/env_systems/web_search_env/embeddings/shard*.index",

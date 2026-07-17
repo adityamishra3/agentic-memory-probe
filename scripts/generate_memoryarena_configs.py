@@ -47,7 +47,7 @@ def render_shopping_config(base: dict, grid: dict) -> dict:
         "memory": {
             "use_step_memory": False,
             "memory_system_name": grid["memory_system_name"],
-            "server_url": "http://0.0.0.0:8000",
+            "server_url": "http://127.0.0.1:8000",
             "timeout": 300,
         },
         "env": {
@@ -58,7 +58,7 @@ def render_shopping_config(base: dict, grid: dict) -> dict:
             # "runs on port 8005" claim is stale/wrong relative to the vendored
             # code; setup_web_search_env.md's "runs on 8001" for the SAME
             # server agrees with the actual code. Matching search's config here.
-            "env_server_url": "http://0.0.0.0:8001",
+            "env_server_url": "http://127.0.0.1:8001",
             "timeout": 3000,
             "env_config": {
                 "upstream_env_server_base": "http://127.0.0.1:36004",
@@ -112,11 +112,11 @@ def render_search_config(base: dict, grid: dict) -> dict:
         "memory": {
             "use_step_memory": False,
             "memory_system_name": grid["memory_system_name"],
-            "memory_url": "http://0.0.0.0:8000",
+            "memory_url": "http://127.0.0.1:8000",
             "no_memory": False,
         },
         "env": {
-            "env_server_url": "http://0.0.0.0:8001",
+            "env_server_url": "http://127.0.0.1:8001",
             "script_path": None,
             "timeout": 3000,
             "index_path": "env/env_systems/web_search_env/embeddings/shard*.index",
