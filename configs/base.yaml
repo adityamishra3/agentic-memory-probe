@@ -8,7 +8,12 @@ tasks:
   - name: shopping
     env_name: webshop
     task_category: all
-    task_file_limit: -1
+    # Full "all" scope is 150 tasks (30 per category x 5 categories) x 6
+    # steps each; at ~1-1.5 min/step observed on a live run, one memory
+    # config alone would take hours and the full 6-config grid multiple
+    # days. Capped to a small validation subset for Phase A -- per spec,
+    # Phase A should be "cheap, fast," not an exhaustive benchmark run.
+    task_file_limit: 3
   - name: search
     env_name: browsecomp-plus
     # NOTE: the real MemoryArena run_search.py requires task_specific.query_ids
