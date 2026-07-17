@@ -1269,12 +1269,31 @@ crashes above.
   export PATH="$JAVA_HOME/bin:$PATH"
   ```
 
-- [ ] **Step 4b: OPENAI_API_KEY** — **blocked, requires the user's own key.**
-  None of the agent/embedding/LLM-judge calls in `run_shopping.py`/
-  `run_search.py`/our `src/llm_client.py` can run without this. Set it in
-  your own shell before Step 5:
+- [x] **Step 4b: OPENAI_API_KEY** (done) — set via a repo-root `.env`
+  (git-ignored; loaded automatically by `src/runner.py` and
+  `scripts/serve_memory.py` via `python-dotenv`, and inherited down every
+  subprocess level from there, so run_shopping.py/run_search.py/the internal
+  launch_lite service never need their own copy). `.env.example` documents
+  the expected keys.
+
+- [x] **Step 4c: shopping catalog size** (done) — `launch_lite.py` hardcodes
+  `"num_products": None`, loading the ENTIRE 1.18M-item, 5.4GB
+  `items_shuffle.json` on every `/create` call. On a 15GB-RAM machine this
+  took 2+ hours and caused severe swap thrashing before it was killed. It
+  does honor a `MEMORYARENA_WEBSHOP_ITEMS_FILE` env var override, so
+  `scripts/filter_shopping_catalog.py` builds a smaller, still-correct
+  substitute: every one of the 150 Phase A test tasks' 694 real
+  `target_asin` ground-truth answers (guaranteed present, at their real
+  content) plus a 100k-item random buffer for realistic BM25/Lucene search
+  coverage (the pre-built `indexes-full` Lucene index is used unmodified;
+  hits for ASINs outside the filtered set are silently dropped by
+  `engine.py`'s own `if asin in product_item_dict` check — not a crash).
+  Result: 466.8MB instead of 5.4GB, verified end-to-end
+  (`WebAgentTextEnv(...).reset()`) at **37 seconds** instead of 2+ hours.
   ```bash
-  export OPENAI_API_KEY=<your key>
+  third_party/MemoryArena/.memoryarena-venv/Scripts/python.exe scripts/filter_shopping_catalog.py
+  # then add to .env:
+  echo 'MEMORYARENA_WEBSHOP_ITEMS_FILE=<repo>/third_party/MemoryArena/data/shopping/items_shuffle_filtered.json' >> .env
   ```
 
 - [ ] **Step 5: Start the environment and memory servers in separate terminals, then smoke-test one config**
