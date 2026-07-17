@@ -52,7 +52,13 @@ def render_shopping_config(base: dict, grid: dict) -> dict:
         },
         "env": {
             "env_name": task["env_name"],
-            "env_server_url": "http://0.0.0.0:8005",
+            # third_party/MemoryArena/env/env_server.py's own __main__ block
+            # hardcodes port 8001 (one shared server for both webshop and
+            # browsecomp-plus, see its ENV_FACTORIES dict) -- setup_web_shopping.md's
+            # "runs on port 8005" claim is stale/wrong relative to the vendored
+            # code; setup_web_search_env.md's "runs on 8001" for the SAME
+            # server agrees with the actual code. Matching search's config here.
+            "env_server_url": "http://0.0.0.0:8001",
             "timeout": 3000,
             "env_config": {
                 "upstream_env_server_base": "http://127.0.0.1:36004",

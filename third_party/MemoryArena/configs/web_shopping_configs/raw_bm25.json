@@ -16,7 +16,7 @@
   },
   "env": {
     "env_name": "webshop",
-    "env_server_url": "http://0.0.0.0:8005",
+    "env_server_url": "http://0.0.0.0:8001",
     "timeout": 3000,
     "env_config": {
       "upstream_env_server_base": "http://127.0.0.1:36004",
