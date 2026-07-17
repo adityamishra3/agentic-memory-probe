@@ -31,9 +31,17 @@ def test_memoryarena_python_defaults_to_bare_python(monkeypatch):
 
 
 def test_memoryarena_python_honors_env_override(monkeypatch):
-    monkeypatch.setenv("MEMORYARENA_PYTHON", "/path/to/.memoryarena-venv/Scripts/python.exe")
+    # A relative override must resolve to an ABSOLUTE path: run_grid_config's
+    # subprocess.run() passes cwd=MEMORYARENA_ROOT, and on Windows a relative
+    # executable path is looked up relative to the CHILD's cwd, not the
+    # caller's -- a relative MEMORYARENA_PYTHON would silently resolve to the
+    # wrong (nonexistent) location once cwd changes.
+    monkeypatch.setenv("MEMORYARENA_PYTHON", "some/relative/.memoryarena-venv/Scripts/python.exe")
     import src.runner as runner_module
     importlib.reload(runner_module)
-    assert runner_module.MEMORYARENA_PYTHON == "/path/to/.memoryarena-venv/Scripts/python.exe"
+    assert Path(runner_module.MEMORYARENA_PYTHON).is_absolute()
+    assert runner_module.MEMORYARENA_PYTHON.endswith(
+        str(Path("some/relative/.memoryarena-venv/Scripts/python.exe"))
+    )
     monkeypatch.delenv("MEMORYARENA_PYTHON", raising=False)
     importlib.reload(runner_module)

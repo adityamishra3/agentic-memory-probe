@@ -35,7 +35,15 @@ MEMORYARENA_ROOT = Path("third_party/MemoryArena")
 # A bare "python" here would resolve to whatever's first on PATH at call
 # time -- silently wrong if that happens to be this project's own env, which
 # lacks those dependencies entirely. Override via MEMORYARENA_PYTHON.
-MEMORYARENA_PYTHON = os.environ.get("MEMORYARENA_PYTHON", "python")
+#
+# Resolved to an absolute path: subprocess.run() below passes cwd=MEMORYARENA_ROOT,
+# and a relative executable path is looked up relative to the CHILD's cwd on
+# Windows, not the caller's -- a relative MEMORYARENA_PYTHON like
+# "third_party/MemoryArena/.memoryarena-venv/Scripts/python.exe" would resolve
+# to the nonsensical "third_party/MemoryArena/third_party/MemoryArena/..." and
+# fail with FileNotFoundError.
+MEMORYARENA_PYTHON = str(Path(os.environ.get("MEMORYARENA_PYTHON", "python")).resolve()) \
+    if os.environ.get("MEMORYARENA_PYTHON") else "python"
 
 
 def make_run_dir(run_id: str) -> Path:
