@@ -19,6 +19,14 @@ import subprocess
 import time
 from pathlib import Path
 
+from dotenv import load_dotenv
+
+# Loads OPENAI_API_KEY (and any other secrets) from a repo-root .env into
+# this process's environment. subprocess.run() below inherits the parent's
+# full environment by default, so once it's here, run_shopping.py/
+# run_search.py's own subprocess sees it too without needing their own .env.
+load_dotenv()
+
 MEMORYARENA_ROOT = Path("third_party/MemoryArena")
 
 # MemoryArena's own dependency stack (torch, spacy, pyserini, mirix, ...) is

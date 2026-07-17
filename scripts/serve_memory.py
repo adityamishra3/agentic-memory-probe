@@ -20,8 +20,19 @@ otherwise identical to running server.py directly.
 import sys
 from pathlib import Path
 
+from dotenv import load_dotenv
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MEMORYARENA_ROOT = REPO_ROOT / "third_party" / "MemoryArena"
+
+# Loads OPENAI_API_KEY (etc.) from a repo-root .env before anything in this
+# process needs it -- register_grid_systems()/PluggableMemorySystem call
+# src.llm_client.get_embedding for every add_chunk request this server
+# handles. Explicit here rather than relying on memory/server.py's own
+# bare load_dotenv() (which happens to also work when CWD is the repo
+# root, but that's an implementation detail of vendored code we don't
+# maintain).
+load_dotenv(REPO_ROOT / ".env")
 
 # memory/server.py does `from memory_systems import (...)` -- an absolute,
 # non-package-relative import -- so third_party/MemoryArena/memory itself
