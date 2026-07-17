@@ -1209,13 +1209,35 @@ uv pip install -r /tmp/requirements-shopping-relaxed.txt --python ./.memoryarena
 # 0.17.0's actual era:
 uv pip install "transformers>=4.6.0,<4.31" --python ./.memoryarena-venv/Scripts/python.exe
 
+# requirements-shopping.txt pins Flask==2.1.2 but doesn't pin werkzeug, so it
+# resolves to a modern werkzeug (3.x) that removed `url_quote` -- Flask
+# 2.1.2's own internals still import it, crashing the internal WebShop Flask
+# service (env/env_systems/web_shopping_env/runtime/service/) at request
+# time with "ImportError: cannot import name 'url_quote' from werkzeug.urls".
+uv pip install "werkzeug<2.2" --python ./.memoryarena-venv/Scripts/python.exe
+
 ./.memoryarena-venv/Scripts/python.exe -m spacy download en_core_web_lg
+
+# env/env_systems/web_shopping_env/upstream_webshop.py::_list_upstream_processes
+# shells out to `ps -eo pid=,args=` (Linux procps flag syntax) to check for
+# leftover upstream WebShop processes before starting a fresh one -- this is
+# not supported by Git-Bash's ps on Windows and always crashes with
+# CalledProcessError, before a single task can run. Since vendored files
+# stay untouched (PROVENANCE.md), the fix is a `sitecustomize.py` dropped
+# into .memoryarena-venv/Lib/site-packages/ (loaded automatically by Python
+# at interpreter startup, lives outside third_party/MemoryArena/ entirely)
+# that monkeypatches _list_upstream_processes with a psutil-based,
+# cross-platform equivalent matching the same launch_module/port matching
+# logic. Requires `uv pip install psutil --python ./.memoryarena-venv/Scripts/python.exe`.
 ```
 
 `.memoryarena-venv/` is git-ignored. Verified end-to-end: `memory.memory_systems`
 imports cleanly (amem/lightmem/zep gracefully report "not found", harmless —
-not used by the grid), and a real Lucene search against the downloaded product
-index (Step 2) returns results.
+not used by the grid), a real Lucene search against the downloaded product
+index (Step 2) returns results, and a full live run_shopping.py invocation
+gets past its upstream WebShop bootstrap (launches the internal Flask
+service, primes an environment via `/create`) without the `ps`/`werkzeug`
+crashes above.
 
 - [x] **Step 2: Download the WebShop product database** (done) into
   `third_party/MemoryArena/data/shopping/` from
