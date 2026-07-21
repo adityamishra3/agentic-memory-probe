@@ -1,5 +1,5 @@
 """
-Registration shim: patches 6 grid memory-system names into MemoryArena's
+Registration shim: patches the grid memory-system names into MemoryArena's
 `MEMORY_FACTORIES` dict at runtime, without forking/modifying any file
 inside `third_party/MemoryArena/`.
 
@@ -29,10 +29,13 @@ environment.
 
 from src.adapters.pluggable_memory_system import PluggableMemorySystem
 
+_WRITE_STRATEGIES = ("raw", "extracted", "summarized", "hierarchical", "structured")
+_RETRIEVAL_METHODS = ("cosine", "bm25", "hybrid")
+
 GRID_SYSTEM_NAMES = [
-    "raw_cosine", "raw_bm25",
-    "extracted_cosine", "extracted_bm25",
-    "summarized_cosine", "summarized_bm25",
+    f"{write_strategy}_{retrieval_method}"
+    for write_strategy in _WRITE_STRATEGIES
+    for retrieval_method in _RETRIEVAL_METHODS
 ]
 
 
@@ -47,8 +50,9 @@ def _make_factory(write_strategy: str, retrieval_method: str):
 
 
 def register_grid_systems() -> None:
-    """Idempotently patch the 6 grid memory-system factories into
-    MemoryArena's MEMORY_FACTORIES dict."""
+    """Idempotently patch the grid memory-system factories (5 write
+    strategies x 3 retrieval methods = 15 configs) into MemoryArena's
+    MEMORY_FACTORIES dict."""
     from memory.server import MEMORY_FACTORIES
 
     for name in GRID_SYSTEM_NAMES:

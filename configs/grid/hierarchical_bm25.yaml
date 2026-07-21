@@ -1,0 +1,3 @@
+write_strategy: hierarchical
+retrieval_method: bm25
+memory_system_name: hierarchical_bm25

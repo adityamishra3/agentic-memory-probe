@@ -34,8 +34,8 @@ uv run python scripts/generate_memoryarena_configs.py
 # Override which memory systems / task types run via env vars, e.g. to scope
 # a comparative pass to a subset of the grid without touching this script:
 #   MEMORYARENA_GRID_SYSTEMS="raw_bm25 extracted_cosine" MEMORYARENA_GRID_TASKS="shopping" bash scripts/run_all.sh
-# Defaults preserve the full 6-system x 2-task grid.
-GRID_SYSTEMS="${MEMORYARENA_GRID_SYSTEMS:-raw_cosine raw_bm25 extracted_cosine extracted_bm25 summarized_cosine summarized_bm25}"
+# Defaults now cover the full Phase B 15-system (5 write x 3 retrieval) x 2-task grid.
+GRID_SYSTEMS="${MEMORYARENA_GRID_SYSTEMS:-raw_cosine raw_bm25 raw_hybrid extracted_cosine extracted_bm25 extracted_hybrid summarized_cosine summarized_bm25 summarized_hybrid hierarchical_cosine hierarchical_bm25 hierarchical_hybrid structured_cosine structured_bm25 structured_hybrid}"
 GRID_TASKS="${MEMORYARENA_GRID_TASKS:-shopping search}"
 
 for memory_system_name in $GRID_SYSTEMS; do

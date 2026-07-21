@@ -1,0 +1,3 @@
+write_strategy: summarized
+retrieval_method: hybrid
+memory_system_name: summarized_hybrid

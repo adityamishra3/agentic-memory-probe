@@ -1,0 +1,3 @@
+write_strategy: structured
+retrieval_method: cosine
+memory_system_name: structured_cosine

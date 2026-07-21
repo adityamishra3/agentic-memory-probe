@@ -28,7 +28,7 @@ def test_render_search_config_uses_grid_memory_system_name():
     assert config["agent"]["model_name"] == "gpt-5-mini"
 
 
-def test_main_writes_all_six_configs_to_both_task_dirs(tmp_path, monkeypatch):
+def test_main_writes_all_fifteen_configs_to_both_task_dirs(tmp_path, monkeypatch):
     from scripts import generate_memoryarena_configs as gen
 
     shopping_out = tmp_path / "shopping"
@@ -39,12 +39,9 @@ def test_main_writes_all_six_configs_to_both_task_dirs(tmp_path, monkeypatch):
     gen.main()
 
     expected_names = {
-        "raw_cosine",
-        "raw_bm25",
-        "extracted_cosine",
-        "extracted_bm25",
-        "summarized_cosine",
-        "summarized_bm25",
+        f"{write_strategy}_{retrieval_method}"
+        for write_strategy in ("raw", "extracted", "summarized", "hierarchical", "structured")
+        for retrieval_method in ("cosine", "bm25", "hybrid")
     }
 
     shopping_files = {p.stem for p in shopping_out.glob("*.json")}

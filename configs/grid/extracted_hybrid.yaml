@@ -1,0 +1,3 @@
+write_strategy: extracted
+retrieval_method: hybrid
+memory_system_name: extracted_hybrid

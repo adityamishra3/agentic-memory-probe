@@ -16,6 +16,7 @@ a known limitation to be resolved before search configs generated here can
 actually be executed by run_search.py.
 """
 
+import argparse
 import json
 from pathlib import Path
 
@@ -28,10 +29,18 @@ SHOPPING_OUT_DIR = REPO_ROOT / "third_party" / "MemoryArena" / "configs" / "web_
 SEARCH_OUT_DIR = REPO_ROOT / "third_party" / "MemoryArena" / "configs" / "web_search_configs"
 
 
-def render_shopping_config(base: dict, grid: dict) -> dict:
+def render_shopping_config(
+    base: dict, grid: dict, memory_port: int = 8000, env_port: int = 8001, upstream_port: int = 36004
+) -> dict:
     """Render a run_shopping.py-compatible config for one grid cell.
 
     Schema matches third_party/MemoryArena/configs/web_shopping_configs/*.json.
+
+    memory_port/env_port/upstream_port default to the original single-lane
+    values (8000/8001/36004) for backward compatibility. scripts/run_lane.sh
+    passes distinct ports per parallel lane so multiple lanes' memory
+    server, env server, and bootstrapped upstream WebShop instance don't
+    collide -- see scripts/run_all_parallel.sh.
     """
     task = base["tasks"][0]
     return {
@@ -47,7 +56,7 @@ def render_shopping_config(base: dict, grid: dict) -> dict:
         "memory": {
             "use_step_memory": False,
             "memory_system_name": grid["memory_system_name"],
-            "server_url": "http://127.0.0.1:8000",
+            "server_url": f"http://127.0.0.1:{memory_port}",
             "timeout": 300,
         },
         "env": {
@@ -58,10 +67,11 @@ def render_shopping_config(base: dict, grid: dict) -> dict:
             # "runs on port 8005" claim is stale/wrong relative to the vendored
             # code; setup_web_search_env.md's "runs on 8001" for the SAME
             # server agrees with the actual code. Matching search's config here.
-            "env_server_url": "http://127.0.0.1:8001",
+            # scripts/serve_env.py overrides this default per lane.
+            "env_server_url": f"http://127.0.0.1:{env_port}",
             "timeout": 3000,
             "env_config": {
-                "upstream_env_server_base": "http://127.0.0.1:36004",
+                "upstream_env_server_base": f"http://127.0.0.1:{upstream_port}",
                 "bootstrap_upstream_env": True,
                 "restart_upstream_env": False,
                 "upstream_launch_module": "env.env_systems.web_shopping_env.runtime.service.launch_lite",
@@ -80,7 +90,11 @@ def render_shopping_config(base: dict, grid: dict) -> dict:
         "task_specific": {
             "task_category": task["task_category"],
             "task_file_limit": task["task_file_limit"],
-            "max_steps": 20,
+            # Cut from 20: across the 178 completed step-episodes so far,
+            # median turns=4, mean=6.1, 92% converged at or under 12, only
+            # 5 hit the old cap of 20 -- 12 preserves the vast majority of
+            # real completions while cutting cost/time on the long tail.
+            "max_steps": 12,
             "split_steps": True,
             "resume": True,
             "include_history": False,
@@ -137,21 +151,47 @@ def render_search_config(base: dict, grid: dict) -> dict:
     }
 
 
-def main() -> None:
+def main(argv: list = None) -> None:
+    """argv defaults to [] (not sys.argv[1:]) so calling main() directly --
+    e.g. from tests, or other scripts importing this module -- doesn't
+    accidentally parse the caller's own CLI args (pytest's `-q`, etc.).
+    scripts/run_lane.sh and other real CLI invocations pass explicit flags,
+    which argparse still reads from sys.argv when run as `__main__` below."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--systems",
+        default=None,
+        help="Comma-separated memory_system_name subset to (re)generate (default: all "
+        "configs/grid/*.yaml). Used by scripts/run_lane.sh so one lane's config "
+        "generation doesn't overwrite another lane's ports for a system it isn't running.",
+    )
+    parser.add_argument("--memory-port", type=int, default=8000)
+    parser.add_argument("--env-port", type=int, default=8001)
+    parser.add_argument("--upstream-port", type=int, default=36004)
+    args = parser.parse_args(argv if argv is not None else [])
+
     base = yaml.safe_load(BASE_CONFIG_PATH.read_text())
     SHOPPING_OUT_DIR.mkdir(parents=True, exist_ok=True)
     SEARCH_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
+    wanted = set(args.systems.split(",")) if args.systems else None
+
     for grid_file in sorted(GRID_DIR.glob("*.yaml")):
         grid = yaml.safe_load(grid_file.read_text())
         name = grid["memory_system_name"]
+        if wanted is not None and name not in wanted:
+            continue
 
         shopping_path = SHOPPING_OUT_DIR / f"{name}.json"
-        shopping_path.write_text(json.dumps(render_shopping_config(base, grid), indent=2))
+        shopping_path.write_text(json.dumps(
+            render_shopping_config(base, grid, args.memory_port, args.env_port, args.upstream_port),
+            indent=2,
+        ))
 
         search_path = SEARCH_OUT_DIR / f"{name}.json"
         search_path.write_text(json.dumps(render_search_config(base, grid), indent=2))
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    main(sys.argv[1:])

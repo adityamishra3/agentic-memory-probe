@@ -1,9 +1,9 @@
-"""Launcher for the MemoryArena memory server with the 6 grid systems registered.
+"""Launcher for the MemoryArena memory server with the grid systems registered.
 
 Running `python third_party/MemoryArena/memory/server.py` directly starts a
 FastAPI process whose module-level `MEMORY_FACTORIES` dict never gets
-patched with the 6 grid memory-system names (raw_cosine, raw_bm25,
-extracted_cosine, extracted_bm25, summarized_cosine, summarized_bm25) --
+patched with the grid memory-system names (see
+src/adapters/register.py's GRID_SYSTEM_NAMES for the full list) --
 `register_grid_systems()` (src/adapters/register.py) only has an effect on
 the process it's called in, and run_shopping.py/run_search.py talk to the
 memory server over HTTP as a *separate* OS process. If that separate
@@ -17,6 +17,7 @@ memory/server.py's own `if __name__ == "__main__":` block, so behavior is
 otherwise identical to running server.py directly.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -50,4 +51,8 @@ import uvicorn  # noqa: E402
 from memory.server import app  # noqa: E402
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # MEMORYARENA_MEMORY_PORT lets scripts/run_lane.sh run several memory
+    # servers side by side (one per parallel lane), each with its own
+    # MEMORY_FACTORIES registry -- see scripts/run_all_parallel.sh.
+    port = int(os.environ.get("MEMORYARENA_MEMORY_PORT", "8000"))
+    uvicorn.run(app, host="0.0.0.0", port=port)

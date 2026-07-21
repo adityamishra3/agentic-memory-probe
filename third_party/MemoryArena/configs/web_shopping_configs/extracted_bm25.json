@@ -38,7 +38,7 @@
   "task_specific": {
     "task_category": "all",
     "task_file_limit": 1,
-    "max_steps": 20,
+    "max_steps": 12,
     "split_steps": true,
     "resume": true,
     "include_history": false

@@ -33,3 +33,19 @@ def test_add_chunk_and_wrap_user_prompt_raw_bm25(monkeypatch):
     wrapped = system.wrap_user_prompt("What did I search for?")
     assert "wireless mouse" in wrapped
     assert "User: What did I search for?" in wrapped
+
+
+def test_accepts_hierarchical_and_structured_write_strategies(monkeypatch):
+    monkeypatch.setattr(store_module, "get_embedding", _fake_embedding)
+    for write_strategy in ("hierarchical", "structured"):
+        system = PluggableMemorySystem(write_strategy=write_strategy, retrieval_method="cosine")
+        assert system.strategy.name == write_strategy
+
+
+def test_accepts_hybrid_retrieval_method(monkeypatch):
+    monkeypatch.setattr(store_module, "get_embedding", _fake_embedding)
+    system = PluggableMemorySystem(write_strategy="raw", retrieval_method="hybrid")
+    system.add_chunk("Step 1: searched for 'wireless mouse'.")
+    # Single entry in the store => pool fits within top_k, so no LLM rerank call needed.
+    wrapped = system.wrap_user_prompt("What did I search for?")
+    assert "wireless mouse" in wrapped

@@ -10,17 +10,22 @@ from typing import List, Optional
 
 from src.retrieval.store import MemoryStore
 from src.retrieval.bm25_retriever import BM25Retriever
+from src.retrieval.hybrid_reranker import HybridReranker
 from src.write_strategies.raw import RawChunkStrategy
 from src.write_strategies.extracted_facts import ExtractedFactsStrategy
 from src.write_strategies.summarized_episodes import SummarizedEpisodesStrategy
+from src.write_strategies.hierarchical import HierarchicalStrategy
+from src.write_strategies.structured import StructuredSchemaStrategy
 
 _STRATEGIES = {
     "raw": RawChunkStrategy,
     "extracted": ExtractedFactsStrategy,
     "summarized": SummarizedEpisodesStrategy,
+    "hierarchical": HierarchicalStrategy,
+    "structured": StructuredSchemaStrategy,
 }
 
-_RETRIEVAL_METHODS = ("cosine", "bm25")
+_RETRIEVAL_METHODS = ("cosine", "bm25", "hybrid")
 
 
 class PluggableMemorySystem:
@@ -50,6 +55,7 @@ class PluggableMemorySystem:
         self.store = MemoryStore()
         self.strategy = _STRATEGIES[write_strategy](self.store)
         self.bm25 = BM25Retriever(self.store) if retrieval_method == "bm25" else None
+        self.hybrid = HybridReranker(self.store) if retrieval_method == "hybrid" else None
 
     def add_chunk(self, chunk: str) -> None:
         """MemoryArena-required: ingest a session/chunk of text into memory."""
@@ -58,6 +64,8 @@ class PluggableMemorySystem:
     def _retrieve(self, query: str) -> List[dict]:
         if self.retrieval_method == "bm25":
             return self.bm25.retrieve(query, top_k=self.top_k)
+        if self.retrieval_method == "hybrid":
+            return self.hybrid.retrieve(query, top_k=self.top_k)
         return self.store.retrieve(query, top_k=self.top_k)
 
     def wrap_user_prompt(self, prompt: str) -> str:

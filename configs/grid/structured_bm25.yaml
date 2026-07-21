@@ -1,0 +1,3 @@
+write_strategy: structured
+retrieval_method: bm25
+memory_system_name: structured_bm25
