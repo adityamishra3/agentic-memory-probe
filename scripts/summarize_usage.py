@@ -24,18 +24,32 @@ def summarize(log_path: Path) -> dict:
     if not log_path.exists():
         return dict(totals)
 
+    corrupted = 0
     with open(log_path) as f:
         for line in f:
             line = line.strip()
             if not line:
                 continue
-            record = json.loads(line)
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                # Concurrent parallel-lane processes appending to the same
+                # file can interleave mid-write on rare occasions (the
+                # append-only design trades this for cross-process safety --
+                # see src/llm_client.py's _log_usage docstring). Skip rather
+                # than crash the whole summary over a handful of corrupted
+                # lines.
+                corrupted += 1
+                continue
             key = (record["kind"], record["model"])
             bucket = totals[key]
             bucket["prompt_tokens"] += record.get("prompt_tokens", 0)
             bucket["completion_tokens"] += record.get("completion_tokens", 0)
             bucket["cost_usd"] += record.get("estimated_cost_usd", 0.0)
             bucket["calls"] += 1
+
+    if corrupted:
+        print(f"[summarize_usage: skipped {corrupted} corrupted line(s) -- see summarize()'s comment]")
 
     return dict(totals)
 

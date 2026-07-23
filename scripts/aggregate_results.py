@@ -10,12 +10,27 @@ it (see src/runner.py's run_grid_config, which copies the task's own
 summary file verbatim into raw_output.json):
 
 - shopping (summary.json/summary_all.json): a flat dict with top-level
-  ``num_tasks``/``num_task_success`` fields.
+  ``num_tasks``/``num_task_success`` fields, PLUS a ``"results"`` list with
+  one entry per individual task (task_id, matched_steps, overall_success,
+  etc. -- see third_party/MemoryArena/run_shopping.py's
+  build_global_summary()).
 - search (results_summary.json, from third_party/MemoryArena/run_search.py):
   ``{"query_ids": [...], "summary": {...}, "per_query": {...}}`` where
   ``summary`` holds ``processed_evaluations``/``evaluated_responses``/
   ``accuracy``/``recall``/etc. -- there is no ``num_tasks``/
-  ``num_task_success`` at any level for this shape.
+  ``num_task_success``/per-task breakdown at any level for this shape.
+
+``aggregate()`` produces one row PER RUN (a single config, e.g. 15
+tasks/category collapsed to one num_tasks/num_task_success count) --
+useful for a quick per-config comparison table, but NOT enough on its own
+for real statistical analysis (confidence intervals, variance across
+tasks) once task_file_limit > 1, since it throws away every individual
+task's outcome. ``aggregate_per_task()`` produces the complementary
+one-row-per-individual-task table (task_id, overall_success,
+matched_steps, etc., each tagged with its run's write_strategy/
+retrieval_method) by reading the same raw_output.json's "results" list
+that aggregate() discards -- this is the table a real per-task variance/CI
+analysis should read, not aggregated.json.
 """
 
 import json
@@ -37,8 +52,10 @@ def _extract_task_metrics(raw_output: dict, task: str | None) -> tuple:
     return raw_output.get("num_tasks"), raw_output.get("num_task_success")
 
 
-def aggregate(results_root: str) -> list[dict]:
-    rows = []
+def _iter_run_dirs(results_root: str):
+    """Yield (run_id, raw_output, config, memory_system_name, task, timestamp)
+    for every complete run dir under results_root. Shared by aggregate() and
+    aggregate_per_task() so run_id/task/timestamp parsing isn't duplicated."""
     for run_dir in sorted(Path(results_root).iterdir()):
         if not run_dir.is_dir():
             continue
@@ -57,6 +74,12 @@ def aggregate(results_root: str) -> list[dict]:
         parts = run_id.rsplit("_", 2)
         task = config.get("task") or (parts[1] if len(parts) == 3 else None)
         timestamp = parts[2] if len(parts) == 3 else None
+        yield run_id, raw_output, config, memory_system_name, task, timestamp
+
+
+def aggregate(results_root: str) -> list[dict]:
+    rows = []
+    for run_id, raw_output, config, memory_system_name, task, timestamp in _iter_run_dirs(results_root):
         num_tasks, num_task_success = _extract_task_metrics(raw_output, task)
         rows.append({
             "run_id": run_id,
@@ -71,10 +94,44 @@ def aggregate(results_root: str) -> list[dict]:
     return rows
 
 
+def aggregate_per_task(results_root: str) -> list[dict]:
+    """One row per INDIVIDUAL task (not collapsed to a per-run count) --
+    needed for any real variance/confidence-interval analysis once
+    task_file_limit > 1, since aggregate()'s num_tasks/num_task_success
+    alone can't distinguish "12 of 15 succeeded" from which 12. Only
+    populated for shopping-shaped output (search has no per-query
+    breakdown at this level -- see module docstring)."""
+    rows = []
+    for run_id, raw_output, config, memory_system_name, task, timestamp in _iter_run_dirs(results_root):
+        if task == "search" or ("summary" in raw_output and "num_tasks" not in raw_output):
+            continue
+        for item in raw_output.get("results", []):
+            rows.append({
+                "run_id": run_id,
+                "memory_system_name": memory_system_name,
+                "write_strategy": config.get("write_strategy"),
+                "retrieval_method": config.get("retrieval_method"),
+                "timestamp": timestamp,
+                "task_id": item.get("task_id"),
+                "task_done": item.get("task_done"),
+                "overall_success": item.get("overall_success"),
+                "completed_steps": item.get("completed_steps"),
+                "matched_steps": item.get("matched_steps"),
+                "total_steps": item.get("total_steps"),
+            })
+    return rows
+
+
 if __name__ == "__main__":
     import sys
 
-    rows = aggregate(sys.argv[1] if len(sys.argv) > 1 else "results")
+    results_root = sys.argv[1] if len(sys.argv) > 1 else "results"
+    rows = aggregate(results_root)
+    task_rows = aggregate_per_task(results_root)
+
     Path("results").mkdir(parents=True, exist_ok=True)
     json.dump(rows, open("results/aggregated.json", "w"), indent=2)
+    json.dump(task_rows, open("results/aggregated_per_task.json", "w"), indent=2)
+
     print(f"Aggregated {len(rows)} runs into results/aggregated.json")
+    print(f"Aggregated {len(task_rows)} individual tasks into results/aggregated_per_task.json")

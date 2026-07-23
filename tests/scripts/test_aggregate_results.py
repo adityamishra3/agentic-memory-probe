@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from scripts.aggregate_results import aggregate
+from scripts.aggregate_results import aggregate, aggregate_per_task
 
 
 def test_aggregate_reads_all_run_dirs(tmp_path):
@@ -31,6 +31,50 @@ def test_aggregate_skips_incomplete_dirs(tmp_path):
     rows = aggregate(str(tmp_path))
     assert len(rows) == 1
     assert rows[0]["run_id"] == "raw_cosine_shopping_1000"
+
+
+def test_aggregate_per_task_preserves_every_individual_task(tmp_path):
+    """Regression test: aggregate()'s num_tasks/num_task_success alone can't
+    tell you WHICH tasks succeeded once task_file_limit > 1 -- confirms
+    aggregate_per_task() reads the same raw_output.json's per-task
+    "results" list that aggregate() discards."""
+    run_dir = tmp_path / "raw_cosine_shopping_1000"
+    run_dir.mkdir()
+    (run_dir / "raw_output.json").write_text(json.dumps({
+        "num_tasks": 3,
+        "num_task_success": 1,
+        "results": [
+            {"task_id": "baking_item_0", "task_done": True, "overall_success": True,
+             "completed_steps": 6, "matched_steps": 6, "total_steps": 6},
+            {"task_id": "baking_item_1", "task_done": True, "overall_success": False,
+             "completed_steps": 6, "matched_steps": 2, "total_steps": 6},
+            {"task_id": "baking_item_2", "task_done": True, "overall_success": False,
+             "completed_steps": 5, "matched_steps": 0, "total_steps": 6},
+        ],
+    }))
+    (run_dir / "config_used.yaml").write_text("write_strategy: raw\nretrieval_method: cosine\n")
+
+    task_rows = aggregate_per_task(str(tmp_path))
+
+    assert len(task_rows) == 3
+    assert [r["task_id"] for r in task_rows] == ["baking_item_0", "baking_item_1", "baking_item_2"]
+    assert [r["overall_success"] for r in task_rows] == [True, False, False]
+    assert all(r["write_strategy"] == "raw" and r["retrieval_method"] == "cosine" for r in task_rows)
+
+
+def test_aggregate_per_task_skips_search_shaped_output(tmp_path):
+    run_dir = tmp_path / "raw_bm25_search_3000"
+    run_dir.mkdir()
+    (run_dir / "raw_output.json").write_text(json.dumps({
+        "query_ids": [1, 2],
+        "summary": {"evaluated_responses": 2, "accuracy": 0.5},
+        "per_query": {},
+    }))
+    (run_dir / "config_used.yaml").write_text(
+        "write_strategy: raw\nretrieval_method: bm25\ntask: search\n"
+    )
+
+    assert aggregate_per_task(str(tmp_path)) == []
 
 
 def test_aggregate_handles_search_shaped_output(tmp_path):
