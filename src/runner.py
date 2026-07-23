@@ -38,13 +38,19 @@ MEMORYARENA_ROOT = Path("third_party/MemoryArena")
 # time -- silently wrong if that happens to be this project's own env, which
 # lacks those dependencies entirely. Override via MEMORYARENA_PYTHON.
 #
-# Resolved to an absolute path: subprocess.run() below passes cwd=MEMORYARENA_ROOT,
+# Made absolute (not resolved): subprocess.run() below passes cwd=MEMORYARENA_ROOT,
 # and a relative executable path is looked up relative to the CHILD's cwd on
 # Windows, not the caller's -- a relative MEMORYARENA_PYTHON like
 # "third_party/MemoryArena/.memoryarena-venv/Scripts/python.exe" would resolve
 # to the nonsensical "third_party/MemoryArena/third_party/MemoryArena/..." and
 # fail with FileNotFoundError.
-MEMORYARENA_PYTHON = str(Path(os.environ.get("MEMORYARENA_PYTHON", "python")).resolve()) \
+# Path.absolute() (not .resolve()) deliberately -- on Linux, `python -m venv`
+# makes .memoryarena-venv/bin/python a SYMLINK to the base interpreter, and
+# .resolve() follows symlinks, silently landing back on the base Python and
+# losing every venv-installed package (torch, requests, ...). .absolute()
+# just prepends cwd without touching the filesystem, so the symlink stays
+# intact and the venv's site-packages are used as intended.
+MEMORYARENA_PYTHON = str(Path(os.environ.get("MEMORYARENA_PYTHON", "python")).absolute()) \
     if os.environ.get("MEMORYARENA_PYTHON") else "python"
 
 
