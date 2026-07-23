@@ -1,6 +1,12 @@
+from src.llm_client import ContentFilteredError
 from src.retrieval import store as store_module
 from src.retrieval.store import MemoryStore
-from src.write_strategies.summarized_episodes import SummarizedEpisodesStrategy, SUMMARY_PROMPT
+from src.write_strategies import summarized_episodes as summarized_episodes_module
+from src.write_strategies.summarized_episodes import (
+    CONTENT_FILTERED_PLACEHOLDER,
+    SUMMARY_PROMPT,
+    SummarizedEpisodesStrategy,
+)
 
 
 def _fake_embedding(text, *args, **kwargs):
@@ -23,3 +29,19 @@ def test_summarized_ingest_returns_single_entry(monkeypatch):
     assert len(ids) == 1
     assert store.get_all()[0].content == "User searched for red shoes, size 9."
     assert store.get_all()[0].strategy == "summarized"
+
+
+def test_content_filtered_stores_placeholder_without_crashing(monkeypatch):
+    monkeypatch.setattr(store_module, "get_embedding", _fake_embedding)
+    store = MemoryStore()
+    strategy = SummarizedEpisodesStrategy(store)
+
+    def _raise_content_filtered(*a, **k):
+        raise ContentFilteredError("simulated jailbreak false positive")
+
+    monkeypatch.setattr(summarized_episodes_module, "llm_call", _raise_content_filtered)
+
+    ids = strategy.ingest_session("Step 1: ...")
+
+    assert len(ids) == 1
+    assert store.get_all()[0].content == CONTENT_FILTERED_PLACEHOLDER

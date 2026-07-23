@@ -12,7 +12,7 @@ whether that cost buys a real accuracy improvement.
 
 from typing import Any, Dict, List
 
-from src.llm_client import llm_call_json
+from src.llm_client import ContentFilteredError, llm_call_json
 from src.retrieval.store import MemoryStore
 from src.retrieval.bm25_retriever import BM25Retriever
 
@@ -59,11 +59,18 @@ class HybridReranker:
 
     def _rerank(self, query: str, candidates: List[Any]) -> List[str]:
         candidate_lines = "\n".join(f"[ID: {c.id}] {c.content}" for c in candidates)
-        result = llm_call_json(
-            RERANK_PROMPT.format(query=query, candidates=candidate_lines),
-            system="You are a precise relevance-ranking system. Respond with JSON only.",
-            temperature=0.0,
-        )
+        try:
+            result = llm_call_json(
+                RERANK_PROMPT.format(query=query, candidates=candidate_lines),
+                system="You are a precise relevance-ranking system. Respond with JSON only.",
+                temperature=0.0,
+            )
+        except ContentFilteredError as e:
+            # See src/llm_client.py's ContentFilteredError docstring --
+            # fall back to the pooled (unranked) candidate order rather
+            # than crash the whole retrieval call over a filtered prompt.
+            print(f"[hybrid_reranker: rerank content-filtered, falling back to pool order: {e}]", flush=True)
+            return [c.id for c in candidates]
         ranked_ids = result.get("ranked_ids", [])
         valid_ids = {c.id for c in candidates}
         ranked_ids = [rid for rid in ranked_ids if rid in valid_ids]

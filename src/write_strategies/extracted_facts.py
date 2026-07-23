@@ -25,7 +25,7 @@ response (if present) is still preserved in entry metadata.
 
 from typing import Dict, List
 
-from src.llm_client import llm_call_json
+from src.llm_client import ContentFilteredError, llm_call_json
 from src.write_strategies.base import BaseStrategy
 
 
@@ -75,6 +75,13 @@ class ExtractedFactsStrategy(BaseStrategy):
             "update": 0,
             "noop": 0,
             "no_conflict": 0,
+            # Azure OpenAI's content-safety filter has been observed
+            # flagging this strategy's conflict-resolution prompt as a
+            # "jailbreak" false positive (see src/llm_client.py's
+            # ContentFilteredError docstring) -- tracked separately so a
+            # methods section can report how often this degrades the
+            # strategy to a plain ADD instead of real conflict resolution.
+            "content_filtered": 0,
         }
 
     def get_conflict_stats(self) -> Dict[str, int]:
@@ -101,11 +108,19 @@ class ExtractedFactsStrategy(BaseStrategy):
         return entry_ids
 
     def _extract_facts(self, session_text: str) -> List[dict]:
-        result = llm_call_json(
-            EXTRACTION_PROMPT.format(conversation=session_text),
-            system="You are a precise information extraction system. Always respond with valid JSON.",
-            temperature=0.0,
-        )
+        try:
+            result = llm_call_json(
+                EXTRACTION_PROMPT.format(conversation=session_text),
+                system="You are a precise information extraction system. Always respond with valid JSON.",
+                temperature=0.0,
+            )
+        except ContentFilteredError as e:
+            # Skip this session's fact extraction entirely rather than
+            # crashing the whole episode over a filtered prompt -- see
+            # src/llm_client.py's ContentFilteredError docstring.
+            print(f"[extracted_facts: extraction content-filtered, skipping session: {e}]", flush=True)
+            self._conflict_stats["content_filtered"] += 1
+            return []
         return result.get("facts", [])
 
     def _resolve_conflict(self, new_fact: str, speakers: List, fact_type: str) -> str:
@@ -138,14 +153,27 @@ class ExtractedFactsStrategy(BaseStrategy):
         existing_text = "\n".join(existing_lines)
 
         # LLM decides
-        result = llm_call_json(
-            CONFLICT_RESOLUTION_PROMPT.format(
-                new_fact=new_fact,
-                existing_memories=existing_text,
-            ),
-            system="You are a memory conflict resolver. Respond with JSON only.",
-            temperature=0.0,
-        )
+        try:
+            result = llm_call_json(
+                CONFLICT_RESOLUTION_PROMPT.format(
+                    new_fact=new_fact,
+                    existing_memories=existing_text,
+                ),
+                system="You are a memory conflict resolver. Respond with JSON only.",
+                temperature=0.0,
+            )
+        except ContentFilteredError as e:
+            # Found running the real grid against Azure OpenAI: its content
+            # filter flags this prompt (asks the model to compare a new
+            # fact against existing memories and decide ADD/UPDATE/NOOP) as
+            # a "jailbreak" false positive on some inputs -- crashed the
+            # whole grid cell before this fallback existed. Treat as ADD
+            # (skip resolution, just add the fact) rather than lose the
+            # fact or crash the episode.
+            print(f"[extracted_facts: conflict resolution content-filtered, defaulting to ADD: {e}]", flush=True)
+            self._conflict_stats["content_filtered"] += 1
+            self._conflict_stats["add"] += 1
+            return self._add_fact(new_fact, speakers, fact_type)
 
         action = result.get("action", "ADD").upper()
 

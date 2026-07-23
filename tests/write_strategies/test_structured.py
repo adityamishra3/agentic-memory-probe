@@ -1,7 +1,9 @@
 import json
 
+from src.llm_client import ContentFilteredError
 from src.retrieval import store as store_module
 from src.retrieval.store import MemoryStore
+from src.write_strategies import structured as structured_module
 from src.write_strategies.structured import StructuredSchemaStrategy
 
 
@@ -44,6 +46,22 @@ def test_ingest_skips_records_without_item(monkeypatch):
         "_extract_records",
         lambda session_text: [{"item": "", "price": None, "rating": None, "compatibility_attrs": []}],
     )
+
+    ids = strategy.ingest_session("Step 1: ...")
+
+    assert ids == []
+    assert store.size() == 0
+
+
+def test_extraction_content_filtered_skips_session_without_crashing(monkeypatch):
+    monkeypatch.setattr(store_module, "get_embedding", _fake_embedding)
+    store = MemoryStore()
+    strategy = StructuredSchemaStrategy(store)
+
+    def _raise_content_filtered(*a, **k):
+        raise ContentFilteredError("simulated jailbreak false positive")
+
+    monkeypatch.setattr(structured_module, "llm_call_json", _raise_content_filtered)
 
     ids = strategy.ingest_session("Step 1: ...")
 

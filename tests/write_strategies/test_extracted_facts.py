@@ -1,3 +1,4 @@
+from src.llm_client import ContentFilteredError
 from src.retrieval import store as store_module
 from src.retrieval.store import MemoryStore
 from src.write_strategies import extracted_facts as extracted_facts_module
@@ -39,3 +40,51 @@ def test_extracted_ingest_returns_one_id_per_fact(monkeypatch):
     contents = [e.content for e in store.get_all()]
     assert "User searched for red shoes." in contents
     assert "User prefers size 9." in contents
+
+
+def test_extraction_content_filtered_skips_session_without_crashing(monkeypatch):
+    """Regression test: Azure OpenAI's content filter flagged this
+    strategy's prompts as a false-positive "jailbreak" mid-grid-run and
+    crashed the whole episode with an unhandled 500 -- see
+    src/llm_client.py's ContentFilteredError docstring."""
+    monkeypatch.setattr(store_module, "get_embedding", _fake_embedding)
+    store = MemoryStore()
+    strategy = ExtractedFactsStrategy(store)
+
+    def _raise_content_filtered(*a, **k):
+        raise ContentFilteredError("simulated jailbreak false positive")
+
+    monkeypatch.setattr(extracted_facts_module, "llm_call_json", _raise_content_filtered)
+
+    ids = strategy.ingest_session("Step 1: ...")
+
+    assert ids == []
+    assert store.size() == 0
+
+
+def test_conflict_resolution_content_filtered_falls_back_to_add(monkeypatch):
+    monkeypatch.setattr(store_module, "get_embedding", _fake_embedding)
+    store = MemoryStore()
+    strategy = ExtractedFactsStrategy(store)
+    # Pre-populate the store so _resolve_conflict actually reaches the
+    # conflict-resolution LLM call (an empty store short-circuits to ADD
+    # before ever calling the LLM).
+    store.add("An existing similar memory entry.", strategy="extracted")
+
+    def _raise_content_filtered(*a, **k):
+        raise ContentFilteredError("simulated jailbreak false positive")
+
+    monkeypatch.setattr(extracted_facts_module, "llm_call_json", _raise_content_filtered)
+    # Force the similarity check to treat the pre-populated entry as a conflict.
+    monkeypatch.setattr(
+        strategy.store, "retrieve",
+        lambda query, top_k: [{"entry": store.get_all()[0], "score": 1.0}],
+    )
+
+    entry_id = strategy._resolve_conflict("A new fact.", ["User"], "preference")
+
+    assert entry_id != ""
+    assert strategy.get_conflict_stats()["content_filtered"] == 1
+    assert strategy.get_conflict_stats()["add"] == 1
+    contents = [e.content for e in store.get_all()]
+    assert "A new fact." in contents

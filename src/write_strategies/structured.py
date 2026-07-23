@@ -25,7 +25,7 @@ inspection.
 import json
 from typing import List
 
-from src.llm_client import llm_call_json
+from src.llm_client import ContentFilteredError, llm_call_json
 from src.write_strategies.base import BaseStrategy
 
 
@@ -64,11 +64,18 @@ class StructuredSchemaStrategy(BaseStrategy):
         return entry_ids
 
     def _extract_records(self, session_text: str) -> List[dict]:
-        result = llm_call_json(
-            self.schema_prompt.format(conversation=session_text),
-            system="You are a precise structured-extraction system. Always respond with valid JSON.",
-            temperature=0.0,
-        )
+        try:
+            result = llm_call_json(
+                self.schema_prompt.format(conversation=session_text),
+                system="You are a precise structured-extraction system. Always respond with valid JSON.",
+                temperature=0.0,
+            )
+        except ContentFilteredError as e:
+            # See src/llm_client.py's ContentFilteredError docstring --
+            # skip this session's structured extraction rather than crash
+            # the whole episode over a filtered prompt.
+            print(f"[structured: extraction content-filtered, skipping session: {e}]", flush=True)
+            return []
         return result.get("records", [])
 
     def _add_record(self, record: dict) -> str:

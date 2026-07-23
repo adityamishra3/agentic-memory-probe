@@ -6,7 +6,9 @@ Mocks the OpenAI client so these run without a live OPENAI_API_KEY."""
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from openai import BadRequestError
 
 from src import llm_client
 
@@ -39,6 +41,33 @@ class _FakeCompletions:
 class _FakeClient:
     def __init__(self, responses):
         self.chat = SimpleNamespace(completions=_FakeCompletions(responses))
+
+
+def _content_filter_error():
+    """Build a real openai.BadRequestError shaped exactly like the one Azure
+    OpenAI's content-safety filter actually returned (observed running the
+    real grid) -- .code == "content_filter" after the SDK's own
+    _make_status_error unwraps the {"error": {...}} envelope into the body
+    passed to the exception (see openai._base_client's _make_status_error)."""
+    request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+    response = httpx.Response(400, request=request, json={"error": {"code": "content_filter"}})
+    body = {"message": "content filtered", "code": "content_filter", "type": None, "param": "prompt"}
+    return BadRequestError("content filtered", response=response, body=body)
+
+
+class _RaisingCompletions:
+    def __init__(self, exc):
+        self.exc = exc
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        raise self.exc
+
+
+class _RaisingClient:
+    def __init__(self, exc):
+        self.chat = SimpleNamespace(completions=_RaisingCompletions(exc))
 
 
 def test_retries_with_doubled_budget_on_empty_content(monkeypatch):
@@ -148,3 +177,30 @@ def test_logs_usage_record_per_call(monkeypatch, tmp_path):
     assert record["prompt_tokens"] == 1000
     assert record["completion_tokens"] == 200
     assert record["estimated_cost_usd"] > 0
+
+
+def test_is_content_filter_error_detects_azure_content_filter():
+    assert llm_client._is_content_filter_error(_content_filter_error()) is True
+
+
+def test_is_content_filter_error_false_for_other_errors():
+    assert llm_client._is_content_filter_error(RuntimeError("something else")) is False
+
+
+def test_llm_call_raises_content_filtered_error_immediately_no_retry(monkeypatch):
+    """Regression test: Azure OpenAI's content filter crashed the whole
+    live grid run with an unhandled 500 -- see docs/007's writeup. Content
+    filter errors must raise ContentFilteredError immediately (not retry --
+    an identical prompt would just get filtered again) so callers get a
+    distinguishable exception to build a safe fallback around."""
+    fake_client = _RaisingClient(_content_filter_error())
+    monkeypatch.setattr(llm_client, "_get_client", lambda: fake_client)
+
+    try:
+        llm_client.llm_call("prompt", max_retries=3)
+        assert False, "expected ContentFilteredError"
+    except llm_client.ContentFilteredError:
+        pass
+
+    # No retry -- exactly one API call attempted, not up to max_retries=3.
+    assert len(fake_client.chat.completions.calls) == 1

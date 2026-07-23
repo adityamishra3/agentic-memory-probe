@@ -52,7 +52,31 @@ import os
 import time
 from typing import List, Optional
 
-from openai import OpenAI
+from openai import BadRequestError, OpenAI
+
+
+class ContentFilteredError(RuntimeError):
+    """Raised when the provider's content-safety filter rejects a prompt
+    (`openai.BadRequestError` with `.code == "content_filter"`), rather than
+    letting that surface as a generic, retry-then-crash exception.
+
+    Found live running the real grid against Azure OpenAI: Azure's
+    Responsible AI content filter flagged src/write_strategies/
+    extracted_facts.py's conflict-resolution prompt as a "jailbreak" false
+    positive (the prompt legitimately asks the model to decide ADD/UPDATE/
+    NOOP by comparing a new fact against existing memories -- structurally
+    similar to a prompt-injection pattern, apparently enough to trip the
+    heuristic) and crashed the whole grid cell with an unhandled 500.
+    Direct OpenAI's API didn't exhibit this in the same runs (Phase A never
+    hit it) -- Azure's content filter is evidently stricter/different for
+    this specific prompt shape. Retrying the identical prompt would just
+    get filtered again, so llm_call raises this immediately (no retry) and
+    callers decide their own safe fallback (e.g. extracted_facts.py treats
+    a filtered conflict-resolution call as ADD rather than crashing)."""
+
+
+def _is_content_filter_error(exc: Exception) -> bool:
+    return isinstance(exc, BadRequestError) and getattr(exc, "code", None) == "content_filter"
 
 # Deliberately NOT calling load_dotenv() here -- this module's functions are
 # lazy about needing API keys (only read env vars at call time, not import
@@ -315,6 +339,11 @@ def llm_call(
                     budget *= 2
             return content
         except Exception as e:
+            if _is_content_filter_error(e):
+                # Retrying an identical prompt just gets filtered again --
+                # raise immediately (not a transient error) so the caller's
+                # own fallback logic runs instead of burning retries.
+                raise ContentFilteredError(str(e)) from e
             if attempt < max_retries - 1:
                 time.sleep(2 ** attempt)
             else:

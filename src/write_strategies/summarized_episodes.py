@@ -16,8 +16,14 @@ a fixed `"unknown date"` value for the prompt's `{timestamp}` placeholder
 
 from typing import List
 
-from src.llm_client import llm_call
+from src.llm_client import ContentFilteredError, llm_call
 from src.write_strategies.base import BaseStrategy
+
+# Fallback content when the summarization prompt gets rejected by a
+# provider's content filter (see src/llm_client.py's ContentFilteredError
+# docstring) -- a placeholder is stored rather than crashing the episode or
+# silently dropping the session's memory entry entirely.
+CONTENT_FILTERED_PLACEHOLDER = "[summary unavailable: content filtered by provider]"
 
 
 SUMMARY_PROMPT = """You are a memory summarization agent. Summarize the following conversation session into a detailed but concise summary.
@@ -47,8 +53,12 @@ class SummarizedEpisodesStrategy(BaseStrategy):
         return [entry_id]
 
     def _summarize(self, session_text: str) -> str:
-        return llm_call(
-            SUMMARY_PROMPT.format(conversation=session_text, timestamp="unknown date"),
-            system="You are a precise summarization system. Capture all important details.",
-            temperature=0.0,
-        )
+        try:
+            return llm_call(
+                SUMMARY_PROMPT.format(conversation=session_text, timestamp="unknown date"),
+                system="You are a precise summarization system. Capture all important details.",
+                temperature=0.0,
+            )
+        except ContentFilteredError as e:
+            print(f"[summarized_episodes: content-filtered, storing placeholder: {e}]", flush=True)
+            return CONTENT_FILTERED_PLACEHOLDER
