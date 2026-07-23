@@ -23,15 +23,63 @@ check already present in the vendored
 third_party/MemoryArena/agent/webshop.py (_use_completion_tokens_param),
 and omits the temperature kwarg entirely for these models rather than
 sending an unsupported value.
+
+AZURE OPENAI SUPPORT: if AZURE_OPENAI_API_KEY and AZURE_OPENAI_ENDPOINT are
+set, this module routes through Azure's newer OpenAI-compatible v1 API
+(`{endpoint}/openai/v1/`, api-version query param) using the plain `OpenAI`
+client rather than the separate `AzureOpenAI` class -- Azure's v1 surface is
+deliberately SDK-compatible, so a `base_url` override is enough, no
+Azure-specific client code needed. `model=` must be the Azure *deployment*
+name, not the base model name, if they differ -- set
+AZURE_OPENAI_CHAT_DEPLOYMENT / AZURE_OPENAI_EMBEDDING_DEPLOYMENT if your
+deployment names don't match "gpt-5-mini"/"text-embedding-3-small"
+verbatim.
+
+USAGE/COST LOGGING: every call appends one JSON line to
+LLM_USAGE_LOG_PATH (default results/usage_log.jsonl) with token counts and
+an estimated cost, using LLM_INPUT_PRICE_PER_1M / LLM_OUTPUT_PRICE_PER_1M /
+LLM_EMBEDDING_PRICE_PER_1M (defaults: gpt-5-mini's official list price,
+$0.125/$1.00/$0.02 per 1M tokens -- override to match your actual
+deployment's billed rate, which may differ from the direct-OpenAI list
+price). Append-only (not read-modify-write) so concurrent parallel-lane
+processes writing to the same file don't race each other; a summary
+script sums the file's lines rather than this module tracking a running
+total in memory (which wouldn't span processes anyway).
 """
 
 import json
+import os
 import time
 from typing import List, Optional
 
 from openai import OpenAI
 
+# Deliberately NOT calling load_dotenv() here -- this module's functions are
+# lazy about needing API keys (only read env vars at call time, not import
+# time) specifically so importing it doesn't require .env/OPENAI_API_KEY to
+# be set (e.g. so tests can import it and stay skipped/offline). Real
+# entrypoints (scripts/serve_memory.py) already call load_dotenv() explicitly
+# before importing anything that reaches this module -- adding it here too
+# previously caused test collection itself to load the real .env, silently
+# un-skipping the live-API test in tests/test_llm_client.py.
+
 _client: Optional[OpenAI] = None
+
+# `or default` rather than os.getenv(key, default) throughout this module:
+# a .env line present but left blank (e.g. from .env.example's template)
+# reads as '', not absent, so the two-arg form would silently resolve to an
+# empty/wrong value instead of falling back -- see _resolve_chat_model's
+# docstring below for where this was first caught.
+USAGE_LOG_PATH = os.getenv("LLM_USAGE_LOG_PATH") or "results/usage_log.jsonl"
+
+# Model names used as default values below are env-configurable (not
+# hardcoded) so switching models (e.g. gpt-5-mini -> gpt-5.4-mini) is a
+# config/env change, not a code edit. Read at import time, same as
+# USAGE_LOG_PATH above -- real entrypoints already call load_dotenv() before
+# importing anything that reaches this module (see the note above on why
+# this module itself doesn't call load_dotenv()).
+DEFAULT_CHAT_MODEL = os.getenv("LLM_CHAT_MODEL") or "gpt-5-mini"
+DEFAULT_EMBEDDING_MODEL = os.getenv("LLM_EMBEDDING_MODEL") or "text-embedding-3-small"
 
 
 def _requires_default_temperature(model: str) -> bool:
@@ -49,30 +97,138 @@ def _supports_reasoning_effort(model: str) -> bool:
     return any(token in model_l for token in ("gpt-5", "o4", "o3"))
 
 
+def _using_azure() -> bool:
+    return bool(os.getenv("AZURE_OPENAI_API_KEY") and os.getenv("AZURE_OPENAI_ENDPOINT"))
+
+
+def azure_agent_env_overrides() -> Optional[dict]:
+    """Env var overrides for routing the VENDORED agent (third_party/MemoryArena/
+    agent/webshop.py) through Azure too, or None if Azure isn't configured.
+
+    webshop.py builds its own OpenAI client as
+    `OpenAI(api_key=self.api_key, base_url=self.base_url)`, falling back to
+    `os.getenv("OPENAI_API_KEY")` / `os.getenv("OPENAI_API_BASE") or
+    os.getenv("OPENAI_BASE_URL")` when config values are blank (which they
+    are, deliberately -- see scripts/generate_memoryarena_configs.py, never
+    write a real secret into a committed JSON config). Empirically confirmed
+    (docs/006-azure-openai-and-usage-logging.md) that Azure's v1 endpoint
+    needs nothing beyond api_key + base_url here, same as this module's own
+    _get_client() -- no api-version query param, which webshop.py has no way
+    to inject anyway.
+
+    Intentionally NOT set globally / written to .env: src/runner.py applies
+    this only to the specific subprocess it spawns (via subprocess.run's
+    `env=` kwarg), so nothing else that might expect the real
+    direct-OpenAI OPENAI_API_KEY (e.g. a judge model not deployed on this
+    Azure resource) is affected.
+    """
+    if not _using_azure():
+        return None
+    endpoint = os.environ["AZURE_OPENAI_ENDPOINT"].rstrip("/")
+    return {
+        "OPENAI_API_KEY": os.environ["AZURE_OPENAI_API_KEY"],
+        "OPENAI_BASE_URL": f"{endpoint}/openai/v1/",
+    }
+
+
+def _resolve_chat_model(model: str) -> str:
+    """Map a base model name to its Azure deployment name, if configured.
+    `or model` rather than `os.getenv(key, model)` deliberately -- a .env
+    line present but left blank (`AZURE_OPENAI_CHAT_DEPLOYMENT=`) reads as
+    `''`, not absent, so the plain two-arg getenv would silently resolve to
+    an empty model name instead of falling back."""
+    if _using_azure():
+        return os.getenv("AZURE_OPENAI_CHAT_DEPLOYMENT") or model
+    return model
+
+
+def _resolve_embedding_model(model: str) -> str:
+    if _using_azure():
+        return os.getenv("AZURE_OPENAI_EMBEDDING_DEPLOYMENT") or model
+    return model
+
+
 def _get_client() -> OpenAI:
-    """Lazily construct the OpenAI client so importing this module doesn't
-    require OPENAI_API_KEY to be set (e.g. when tests are skipped)."""
+    """Lazily construct the client so importing this module doesn't require
+    an API key to be set (e.g. when tests are skipped). Routes through
+    Azure's v1-compatible endpoint when AZURE_OPENAI_API_KEY/ENDPOINT are
+    set, otherwise the direct OpenAI API.
+
+    `api-version` is only sent if AZURE_OPENAI_API_VERSION is explicitly set
+    -- newer Azure AI Foundry endpoints (*.services.ai.azure.com, as opposed
+    to the classic *.openai.azure.com deployments-based surface) have been
+    observed working with no api-version query param at all, so a hardcoded
+    default here would risk sending an unwanted/wrong param rather than
+    matching what's actually confirmed to work."""
     global _client
     if _client is None:
-        _client = OpenAI()
+        if _using_azure():
+            endpoint = os.environ["AZURE_OPENAI_ENDPOINT"].rstrip("/")
+            client_kwargs = {
+                "api_key": os.environ["AZURE_OPENAI_API_KEY"],
+                "base_url": f"{endpoint}/openai/v1/",
+            }
+            api_version = os.getenv("AZURE_OPENAI_API_VERSION")
+            if api_version:
+                client_kwargs["default_query"] = {"api-version": api_version}
+            _client = OpenAI(**client_kwargs)
+        else:
+            _client = OpenAI()
     return _client
 
 
-def get_embedding(text: str, model: str = "text-embedding-3-small", verbose: bool = False) -> List[float]:
+def _log_usage(kind: str, model: str, prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
+    """Append one usage record. Best-effort: a logging failure must never
+    break the actual LLM call it's recording."""
+    try:
+        # `or default` rather than os.getenv(key, default): a .env line
+        # present but left blank reads as '', not absent -- see the same
+        # fix/comment on _resolve_chat_model above.
+        input_price = float(os.getenv("LLM_INPUT_PRICE_PER_1M") or "0.125")
+        output_price = float(os.getenv("LLM_OUTPUT_PRICE_PER_1M") or "1.00")
+        embedding_price = float(os.getenv("LLM_EMBEDDING_PRICE_PER_1M") or "0.02")
+
+        if kind == "embedding":
+            cost = (prompt_tokens / 1_000_000) * embedding_price
+        else:
+            cost = (prompt_tokens / 1_000_000) * input_price + (completion_tokens / 1_000_000) * output_price
+
+        record = {
+            "kind": kind,
+            "model": model,
+            "azure": _using_azure(),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "estimated_cost_usd": round(cost, 6),
+        }
+        os.makedirs(os.path.dirname(USAGE_LOG_PATH) or ".", exist_ok=True)
+        with open(USAGE_LOG_PATH, "a") as f:
+            f.write(json.dumps(record) + "\n")
+    except Exception as e:
+        print(f"[llm_client: usage logging failed (non-fatal): {e}]", flush=True)
+
+
+def get_embedding(text: str, model: str = DEFAULT_EMBEDDING_MODEL, verbose: bool = False) -> List[float]:
     """Get embedding for a single text string."""
     text = text.replace("\n", " ").strip()
     if not text:
         return [0.0] * 1536
     if verbose:
         print(f"[Embedding API call: {len(text)} chars]", end=" ", flush=True)
-    response = _get_client().embeddings.create(input=[text], model=model)
+    resolved_model = _resolve_embedding_model(model)
+    response = _get_client().embeddings.create(input=[text], model=resolved_model)
+    if response.usage:
+        _log_usage("embedding", model, prompt_tokens=response.usage.prompt_tokens)
     return response.data[0].embedding
 
 
-def get_embeddings_batch(texts: List[str], model: str = "text-embedding-3-small") -> List[List[float]]:
+def get_embeddings_batch(texts: List[str], model: str = DEFAULT_EMBEDDING_MODEL) -> List[List[float]]:
     """Get embeddings for a batch of texts."""
     cleaned = [t.replace("\n", " ").strip() or "empty" for t in texts]
-    response = _get_client().embeddings.create(input=cleaned, model=model)
+    resolved_model = _resolve_embedding_model(model)
+    response = _get_client().embeddings.create(input=cleaned, model=resolved_model)
+    if response.usage:
+        _log_usage("embedding", model, prompt_tokens=response.usage.prompt_tokens)
     return [d.embedding for d in response.data]
 
 
@@ -82,7 +238,7 @@ EMPTY_COMPLETION_RETRIES = 2
 def llm_call(
     prompt: str,
     system: str = "You are a helpful assistant.",
-    model: str = "gpt-5-mini",
+    model: str = DEFAULT_CHAT_MODEL,
     temperature: Optional[float] = 0.0,
     max_tokens: int = 2048,
     json_mode: bool = False,
@@ -112,7 +268,11 @@ def llm_call(
     print(f"[llm_call: model={model} temperature={logged_temperature}]", end=" ", flush=True)
 
     kwargs = {
-        "model": model,
+        # The resolved (possibly Azure-deployment) name goes to the API;
+        # every classification check above/below (_requires_default_temperature,
+        # _supports_reasoning_effort, pricing lookup) uses the original base
+        # `model` name, since an Azure deployment can be renamed to anything.
+        "model": _resolve_chat_model(model),
         "messages": [
             {"role": "system", "content": system},
             {"role": "user", "content": prompt},
@@ -136,6 +296,13 @@ def llm_call(
                     **kwargs, max_completion_tokens=budget
                 )
                 content = response.choices[0].message.content
+                if response.usage:
+                    _log_usage(
+                        "chat",
+                        model,
+                        prompt_tokens=response.usage.prompt_tokens,
+                        completion_tokens=response.usage.completion_tokens,
+                    )
                 if content:
                     return content
                 if empty_attempt < EMPTY_COMPLETION_RETRIES - 1:
@@ -157,7 +324,7 @@ def llm_call(
 def llm_call_json(
     prompt: str,
     system: str = "You are a helpful assistant.",
-    model: str = "gpt-5-mini",
+    model: str = DEFAULT_CHAT_MODEL,
     temperature: Optional[float] = 0.0,
     **kwargs,
 ) -> dict:

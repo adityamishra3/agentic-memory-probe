@@ -21,6 +21,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from src.llm_client import azure_agent_env_overrides
+
 # Loads OPENAI_API_KEY (and any other secrets) from a repo-root .env into
 # this process's environment. subprocess.run() below inherits the parent's
 # full environment by default, so once it's here, run_shopping.py/
@@ -73,6 +75,35 @@ def snapshot_run_metadata(run_dir: Path, config_path: str, seed: int) -> None:
     (run_dir / "git_commit.txt").write_text(commit or "unknown")
 
 
+def find_latest_shopping_summary(shopping_output_root: Path) -> Path:
+    """Pick the summary file to copy as this run's raw_output.json, out of
+    a shopping memory system's output tree
+    (results/shopping/<memory_system_name>/<category>/<run_tag>/summary.json,
+    plus a cross-category results/shopping/<memory_system_name>/<run_tag>/
+    summary_all.json when a single run_shopping.py invocation covered more
+    than one category).
+
+    Picked by MOST RECENT MTIME, not sorted(...)[0] (alphabetical) -- a real
+    bug found by running two single-category invocations of the same
+    memory_system_name back-to-back (e.g. a "baking" smoke test followed by
+    a "beauty" one): with both categories' summary.json present and no
+    summary_all.json, alphabetical sort silently picked "baking" (b-a < b-e)
+    even though "beauty" was the run that had just completed -- no error,
+    just silently wrong data copied into results/. Most-recent-mtime is
+    correct for both that scenario and the normal task_category: "all" case
+    (where there's only one summary_all.json anyway)."""
+    summary_all_candidates = list(shopping_output_root.glob("*/summary_all.json"))
+    if summary_all_candidates:
+        return max(summary_all_candidates, key=lambda p: p.stat().st_mtime)
+
+    per_category_summaries = list(shopping_output_root.rglob("summary.json"))
+    if not per_category_summaries:
+        raise FileNotFoundError(
+            f"No summary.json or summary_all.json found under {shopping_output_root}"
+        )
+    return max(per_category_summaries, key=lambda p: p.stat().st_mtime)
+
+
 def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
     """Run one grid cell (task x memory_system) end-to-end via MemoryArena.
 
@@ -98,6 +129,18 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
     else:
         raise ValueError(f"Unknown task type: {task!r} (expected 'shopping' or 'search')")
 
+    # Route the vendored agent's own turn-taking calls (WebShop/search
+    # actions) through Azure too, if configured -- scoped to just this
+    # subprocess's env (not this process's own, not written to .env), so
+    # anything else that might expect the real direct-OpenAI OPENAI_API_KEY
+    # (e.g. a judge model not deployed on this Azure resource) is
+    # unaffected. See azure_agent_env_overrides()'s docstring for why this
+    # is safe and sufficient -- no vendored source is modified.
+    subprocess_env = os.environ.copy()
+    azure_overrides = azure_agent_env_overrides()
+    if azure_overrides:
+        subprocess_env.update(azure_overrides)
+
     subprocess.run(
         [
             MEMORYARENA_PYTHON,
@@ -107,6 +150,7 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
         ],
         cwd=str(MEMORYARENA_ROOT),
         check=True,
+        env=subprocess_env,
     )
 
     if task == "shopping":
@@ -119,21 +163,9 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
         # value is known to us ahead of time (our generated configs set
         # task_specific.task_category: "all", so run_shopping.py iterates
         # every category and writes one summary.json per category directory),
-        # so we cannot hardcode the path here. When more than one category
-        # runs, run_shopping.py additionally writes a cross-category
-        # aggregate at output_dir / <run_tag> / summary_all.json (one level
-        # up from the per-category summaries) -- prefer that when present.
+        # so we cannot hardcode the path here.
         shopping_output_root = MEMORYARENA_ROOT / f"results/shopping/{memory_system_name}"
-        summary_all_candidates = sorted(shopping_output_root.glob("*/summary_all.json"))
-        if summary_all_candidates:
-            source_path = summary_all_candidates[0]
-        else:
-            per_category_summaries = sorted(shopping_output_root.rglob("summary.json"))
-            if not per_category_summaries:
-                raise FileNotFoundError(
-                    f"No summary.json or summary_all.json found under {shopping_output_root}"
-                )
-            source_path = per_category_summaries[0]
+        source_path = find_latest_shopping_summary(shopping_output_root)
     else:
         source_path = MEMORYARENA_ROOT / ma_output_dir / summary_name
 
