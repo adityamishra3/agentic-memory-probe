@@ -49,3 +49,28 @@ def test_accepts_hybrid_retrieval_method(monkeypatch):
     # Single entry in the store => pool fits within top_k, so no LLM rerank call needed.
     wrapped = system.wrap_user_prompt("What did I search for?")
     assert "wireless mouse" in wrapped
+
+
+def test_wrap_user_prompt_matches_memoryarena_envelope(monkeypatch):
+    """Mirrors third_party/MemoryArena/memory/memory_systems/rag.py:49-68."""
+    monkeypatch.setattr(store_module, "get_embedding", _fake_embedding)
+    monkeypatch.setattr(store_module, "get_embeddings_batch", _fake_embeddings_batch)
+
+    system = PluggableMemorySystem(write_strategy="raw", retrieval_method="bm25")
+
+    # Empty store still emits the wrapper, holding the literal "None".
+    assert system.wrap_user_prompt("q?") == (
+        "<memory_context>\nNone\n</memory_context>\nUser: q?"
+    )
+
+    system.add_chunk("Step 1: searched for 'wireless mouse'.")
+    wrapped = system.wrap_user_prompt("What did I search for?")
+    lines = wrapped.split("\n")
+    assert lines[0] == "<memory_context>"
+    assert lines[-2] == "</memory_context>"
+    assert lines[-1] == "User: What did I search for?"
+    # Each retrieved entry is individually delimited.
+    assert all(
+        line.startswith("<memory>") and line.endswith("</memory>")
+        for line in lines[1:-2]
+    )

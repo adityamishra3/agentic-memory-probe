@@ -27,6 +27,13 @@ _STRATEGIES = {
 
 _RETRIEVAL_METHODS = ("cosine", "bm25", "hybrid")
 
+# Single source of truth for retrieval depth, matching Memory Probe's
+# docs/memory-probe-main/configs/settings.py:12 (RETRIEVAL_TOP_K = 5).
+# MemoryArena's server constructs memory systems via `factory()` with no
+# arguments (third_party/MemoryArena/memory/server.py:101), so there is no
+# call-site to pass this from -- it must be a constant here, not config.
+RETRIEVAL_TOP_K = 5
+
 
 class PluggableMemorySystem:
     """Adapter satisfying MemoryArena's memory-system interface."""
@@ -35,7 +42,7 @@ class PluggableMemorySystem:
         self,
         write_strategy: str,
         retrieval_method: str,
-        top_k: int = 5,
+        top_k: int = RETRIEVAL_TOP_K,
         user_id: Optional[str] = None,
     ) -> None:
         if write_strategy not in _STRATEGIES:
@@ -69,10 +76,26 @@ class PluggableMemorySystem:
         return self.store.retrieve(query, top_k=self.top_k)
 
     def wrap_user_prompt(self, prompt: str) -> str:
-        """MemoryArena-required: inject retrieved memory context around the user prompt."""
-        if self.store.size() == 0:
-            return f"User: {prompt}"
+        """MemoryArena-required: inject retrieved memory context around the user prompt.
 
-        retrieved = self._retrieve(prompt)
-        context = "\n".join(r["entry"].content for r in retrieved)
-        return f"<memory_context>\n{context}\n</memory_context>\nUser: {prompt}"
+        Emits the exact envelope every MemoryArena memory system uses (see
+        third_party/MemoryArena/memory/memory_systems/rag.py's
+        wrap_user_prompt): one <memory>...</memory> per retrieved entry, and
+        an always-present <memory_context> wrapper holding the literal "None"
+        when the store is empty or retrieval returns nothing.
+        """
+        lines = ["<memory_context>"]
+
+        if self.store.size() == 0:
+            lines.append("None")
+        else:
+            retrieved = self._retrieve(prompt)
+            if retrieved:
+                for r in retrieved:
+                    lines.append(f"<memory>{r['entry'].content}</memory>")
+            else:
+                lines.append("None")
+
+        lines.append("</memory_context>")
+        lines.append(f"User: {prompt}")
+        return "\n".join(lines)

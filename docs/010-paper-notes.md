@@ -182,3 +182,238 @@ write strategy's fidelity. Worth flagging as a confound when comparing
 results, and the `content_filtered` counter (`extracted_facts.py`'s
 `get_conflict_stats()`) exists specifically so the real frequency can be
 reported rather than guessed at.
+
+## Implementation-parity audit vs. reference sources (2026-07-25)
+
+An earlier audit flagged five deviations from
+`third_party/MemoryArena/memory/memory_systems/rag.py`. That comparison
+used the wrong reference: `rag.py` is one of MemoryArena's *competing
+baselines* (their BM25 / Text-Embedding-3-Small rows in Table 3), not the
+harness contract our retrieval code is supposed to match. The reference
+for the retrieval mechanics is Memory Probe, whose taxonomy we extend.
+Verified against primary sources:
+
+- **top_k=5 is correct, not a deviation.** Memory Probe's
+  `docs/memory-probe-main/configs/settings.py:12` sets
+  `RETRIEVAL_TOP_K = 5`. Lowering to `rag.py`'s default of 3 would break
+  comparability with the study being extended.
+- **No `score > 0` cutoff is correct.** `docs/memory-probe-main/memory_store.py:119`
+  has no filter; `src/retrieval/store.py:122` is a byte-identical port.
+  MemoryArena's own BM25 path also does not filter (`rag.py:113-114`
+  comments this explicitly); only its embedding path does, so `rag.py` is
+  not internally consistent on this point either.
+- **BM25 `.lower().split()` tokenization is correct.**
+  `docs/memory-probe-main/retrieval/bm25_retriever.py` uses
+  `entry.content.lower().split()`; our file differs by one import line.
+- **Raw entries are per-turn, not whole sessions.**
+  `third_party/MemoryArena/run_shopping.py:807-820` (`build_memory_entries`)
+  emits one entry per turn and `memory.add()` is called per entry
+  (`:979-980` step-memory path, `:1013-1015` end-of-episode path). The
+  claim that `raw.py` stores an unsplit whole-session blob is false.
+  Residual real point: a single WebShop observation page can occasionally
+  exceed 2048 tokens, and only `raw` would be affected (extracted /
+  summarized compress at write time) -- worth measuring rather than
+  assuming. Note Memory Probe's own `strategies/verbatim_rag.py` chunks
+  in groups of 3 turns, so our actual granularity deviation from Memory
+  Probe is 1-turn vs. 3-turn entries.
+
+### Real parity gaps found (all in the hybrid arm)
+
+These are ordering-relevant and were missed by the earlier audit. Not yet
+fixed as of this entry.
+
+1. **Candidate pool 33% smaller than reference.** Memory Probe's
+   `configs/settings.py:14` sets `HYBRID_CANDIDATE_MULTIPLIER = 3`;
+   `src/retrieval/hybrid_reranker.py:31` defaults to
+   `pool_multiplier: int = 2` with no config override. We pool 10
+   candidates per query where Memory Probe pools 15. Systematically
+   handicaps every hybrid config relative to the reference.
+2. **Reranker candidate truncation differs, non-uniformly.** Memory Probe
+   passes `content[:200]` per candidate to the LLM judge; ours passes full
+   `c.content` (`hybrid_reranker.py:60`). Because raw entries are long and
+   extracted/summarized entries are short, our judge sees far more raw
+   text than Memory Probe's judge did. This is a plausible raw-hybrid
+   inflating confound and must be either matched or disclosed.
+3. **Rerank prompt semantics inverted.** Memory Probe instructs "Only
+   return IDs that are actually relevant. If fewer than k are relevant,
+   return fewer"; ours instructs "Include every candidate ID exactly
+   once," so we always fill top_k and inject marginal context Memory
+   Probe would have dropped.
+
+Minor / uniform: our `wrap_user_prompt` newline-joins entry contents and
+omits the `<memory_context>` wrapper on an empty store, where every
+MemoryArena baseline emits `<memory>...</memory>` per entry and always
+emits the wrapper. This is the one place `rag.py` *is* the right reference
+(it defines the harness interface), but the deviation is uniform across
+write strategies and so cannot flip a raw-vs-summarized ordering.
+
+**Caveat if any of these are fixed mid-run:** each task gets a fresh,
+isolated memory store, so pre-fix and post-fix tasks do not contaminate
+each other -- but a config's task sample would then be a mixture of two
+retrieval behaviours. That mixture must be disclosed, or affected configs
+re-run from scratch.
+
+### Resolution (2026-07-25, same day)
+
+All four real gaps were fixed, so no departure from the reference needs
+disclosing on these axes:
+
+1. `pool_multiplier` 2 -> 3 (`src/retrieval/hybrid_reranker.py`), matching
+   `HYBRID_CANDIDATE_MULTIPLIER = 3`. Hybrid now pools 15 candidates/query.
+2. Judge candidates truncated to 200 chars (`CANDIDATE_PREVIEW_CHARS`),
+   matching Memory Probe's `content[:200]`. This removes the raw-favoring
+   asymmetry. Truncation is judge-only -- entries injected into the agent
+   prompt keep full content (pinned by a regression test).
+3. Rerank prompt reverted to Memory Probe's wording, including the "only
+   return IDs that are actually relevant / return fewer" instruction and
+   the explicit top-k in the prompt body.
+4. `wrap_user_prompt` now emits MemoryArena's exact envelope: one
+   `<memory>...</memory>` per entry, and an always-present
+   `<memory_context>` wrapper holding "None" when empty
+   (`rag.py:49-68`).
+
+The four non-issues (top_k=5, no `score > 0` cutoff, `.lower().split()`
+BM25 tokenization, per-turn raw entries) were deliberately left alone;
+"fixing" them would have moved the implementation away from Memory Probe.
+
+Test coverage was added for each fix -- the pre-existing adapter and
+reranker tests were loose enough to pass under both old and new behaviour,
+so they would not have caught either regression. Suite: 60 passed,
+3 skipped.
+
+**Open measurement, not yet done:** what fraction of WebShop per-turn
+entries exceed 2048 tokens (the only surviving asymmetry, since just `raw`
+stores uncompressed observations). Requires re-running with trajectory
+artifacts saved -- no current run persists `memory_entries`.
+
+**Run hygiene:** fixes 1-3 change hybrid retrieval behaviour and fix 4
+changes the prompt envelope for *every* config, so any task already
+executed used the old behaviour. Because each task gets a fresh isolated
+store, completed and pending tasks do not contaminate each other, but a
+sample spanning the fix is a mixture of two prompt formats and must either
+be re-run or disclosed as such.
+
+### Comparability boundary: we match Memory Probe, not MemoryArena's RAG baseline
+
+Verified, not assumed: MemoryArena's harness contract is exactly two methods
+(`third_party/MemoryArena/memory/server.py:106-119` -- `add_chunk(chunk)` and
+`wrap_user_prompt(question)`). Retrieval depth, tokenization, score
+thresholds and chunk granularity are internal to each memory system and
+unconstrained by the harness. MemoryArena's own baselines disagree on them:
+`rag.py:19` uses `top_k=3`, `amem.py:48` uses `k=5`, `lightmem.py:115` uses
+`limit=5`, `long_context.py:13` does no retrieval at all (120k-token
+context), and Letta/Mem0/GraphRAG delegate entirely to the vendor system.
+`rag.py`'s top_k=3 is therefore one baseline's choice and the outlier -- two
+other MemoryArena baselines use 5, matching Memory Probe and us.
+
+This is why the envelope fix was different in kind from the other three:
+`wrap_user_prompt`'s output format *is* the harness contract, so `rag.py` was
+the correct reference there. The retrieval internals are not, and Memory
+Probe is the correct reference for those.
+
+**Consequence to state in the paper:** our absolute numbers are NOT directly
+comparable to MemoryArena's Table 3 BM25 / Text-Embedding-3-Small columns
+(different top_k, tokenization, score handling, chunk granularity). The
+comparisons our design does support are (a) internal, across our 15
+write-strategy x retrieval-method cells, which are mutually consistent, and
+(b) methodological alignment with Memory Probe. Any table placing our
+percentages beside their Table 3 percentages needs an explicit caveat or
+should be omitted.
+
+## Run-plumbing blockers found and fixed pre-launch (2026-07-25)
+
+An independent audit of the experiment plumbing (separate from the parity
+audit above) found five blockers. All are fixed; the ones with write-up
+consequences are noted.
+
+1. **Zero retries on transient API errors** (`src/llm_client.py`).
+   `max_retries` defaulted to 1, and the guard `attempt < max_retries - 1`
+   evaluates to `0 < 0` -- so nothing was ever retried on a 429/5xx/timeout.
+   **This was the most serious finding, because the exposure is not uniform
+   across the grid:** `raw` makes zero write-time LLM calls, extracted /
+   structured / hierarchical make 1+N per chunk, and `hybrid` makes one per
+   query. Worse, hybrid's query-time call sits INSIDE MemoryArena's
+   per-episode try/except (`run_shopping.py:920`), so a failure there was
+   silently recorded as a TASK FAILURE rather than crashing -- systematically
+   depressing hybrid's measured success rate relative to cosine/bm25, which
+   make no query-time call and cannot fail this way. Unfixed, this could
+   have manufactured a "reranking doesn't pay for itself" result out of API
+   flakiness. Fixed: `max_retries=5` with exponential backoff, plus a broad
+   fallback in `HybridReranker._rerank` that degrades to unranked pool order
+   instead of failing the task, with `rerank_calls` / `rerank_fallbacks`
+   counters so the degradation rate is REPORTABLE. **Report that rate in the
+   paper.** Corroborating evidence this was already biting: four uncommitted
+   config files were a hand-rolled retry lane on port 8010 covering exactly
+   the four most LLM-heavy cells.
+
+2. **Empty completions silently poisoned `summarized`** (`src/llm_client.py`).
+   A persistent empty completion returned `""`; `summarized` then stored the
+   empty string, `get_embedding("")` produced a zero vector, and the entry
+   could never be surfaced by cosine -- the session's content was lost with
+   no exception and no counter. The same event made the JSON strategies crash
+   loudly. Two different silent biases, one root cause. Fixed: raises
+   `EmptyCompletionError`, retried as transient.
+
+3. **`resume: True` would have reused pre-fix results in all 15 cells**
+   (`scripts/generate_memoryarena_configs.py`). 79 per-task result files plus
+   ~1073 trajectory artifacts existed under
+   `third_party/MemoryArena/results/shopping/`, covering every config, all
+   computed under the old prompt envelope. Fixed to `False`; the archive
+   procedure is in `docs/011-vm-fresh-start-run-instructions.md`.
+
+4. **Aggregation double-counted stale runs** (`scripts/aggregate_results.py`).
+   It iterated every dir under `results/` with no latest-run selection, and
+   4-7 dirs existed per config (7 for `raw_cosine`, 1 for `structured_hybrid`).
+   `aggregate_per_task` therefore emitted each (config, task_id) once per run
+   with conflicting `overall_success` values from different revisions, so any
+   mean or CI mixed incompatible runs weighted by re-run count. Fixed with
+   latest-run-per-(config, task) selection.
+
+5. **`run_all.sh` would have died after cell 1 of 15.** Its `GRID_TASKS`
+   default included `search`, whose `query_ids: all` placeholder makes
+   `run_search.py:264` iterate the string into `['a','l','l']`, match nothing,
+   and `sys.exit(1)`. Fixed by removing `search` from the default.
+
+### Dead config keys removed
+
+`retrieval_top_k` and `seed` in `configs/base.yaml` were read by NOTHING
+(verified: the only occurrence of either string in the repo was that file).
+Because `config_used.yaml` snapshots `base.yaml` as the run's provenance
+record, they were recording controls that controlled nothing. Removed;
+top-k is now `RETRIEVAL_TOP_K` in
+`src/adapters/pluggable_memory_system.py`, citing `settings.py:12`.
+
+### Statistical power: why n=150 and not n=5
+
+`task_file_limit` was 1, which is tasks PER CATEGORY across 5 categories =
+**n=5 per cell**, not 150. At n=5 the standard error on a cell's success rate
+is ~22 percentage points, so no ranking among the 15 cells would be
+distinguishable from noise. n=30 gives ~9pp (pairwise MDE ~36pp); n=150 gives
+~4pp (pairwise MDE ~16pp) -- the first setting at which the 5-15pp effects
+this study is chasing are detectable at all. Set to 30 (=> n=150, 2250 tasks).
+
+Cost, measured rather than estimated: median **100s/step** across 378 real
+step transitions in the pre-fix artifacts, x6 steps = ~10 min/task => ~6-7
+days on 3 parallel lanes. The hybrid lane is the long pole (extra LLM call
+per query), and total wall clock is the slowest lane. The earlier "~17 day"
+figure assumed serial execution.
+
+### Analysis plan -- decide BEFORE seeing results
+
+15 cells means 105 pairwise comparisons. Reporting the winners of 105 tests
+is p-hacking, and a Bonferroni correction across 105 would erase every real
+effect. Analyze as the 5x3 factorial it is (write-strategy and
+retrieval-method main effects plus interaction, e.g. logistic regression on
+per-task binary success), and pre-specify the two or three focal contrasts --
+suggested: raw vs. summarized within each retrieval method, and hybrid vs.
+cosine within each write strategy. Committing to this before the run is what
+makes it credible.
+
+### Still-open items
+
+- **Run-to-run variance is unmeasured** with one run per cell and is fully
+  conflated with between-cell differences. One replicate cell (~8h) would
+  quantify it. Not yet decided.
+- **The >2048-token entry rate is unmeasured** -- only `raw` stores
+  uncompressed observations, so it alone is exposed to very long entries.
+  Needs `--save-trajectories`.

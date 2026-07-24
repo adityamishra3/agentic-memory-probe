@@ -96,7 +96,15 @@ def render_shopping_config(
             # real completions while cutting cost/time on the long tail.
             "max_steps": 12,
             "split_steps": True,
-            "resume": True,
+            # MUST stay False. With resume=True, run_shopping.py returns
+            # previously-computed per-task results unchanged, so any task
+            # already present under third_party/MemoryArena/results/shopping/
+            # is silently reused -- including tasks computed under a DIFFERENT
+            # prompt envelope or different hybrid retrieval parameters. That
+            # makes each grid cell an undetectable mixture of experimental
+            # conditions. Archive that directory for a clean run instead; see
+            # docs/011-vm-fresh-start-run-instructions.md.
+            "resume": False,
             "include_history": False,
         },
         "output": {

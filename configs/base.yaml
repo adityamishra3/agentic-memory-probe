@@ -2,21 +2,37 @@ agent:
   model_name: gpt-5-mini
   backend: openai
   api_key_env: OPENAI_API_KEY
-retrieval_top_k: 5
-seed: 42
+# NOTE: `retrieval_top_k` and `seed` keys used to live here and were read by
+# NOTHING (verified: the only occurrence of either string in the repo was
+# this file). They were removed rather than wired up, because
+# `config_used.yaml` snapshots this file as the run's provenance record --
+# recording knobs that control nothing is worse than omitting them.
+#   - top-k is RETRIEVAL_TOP_K in src/adapters/pluggable_memory_system.py,
+#     sourced from docs/memory-probe-main/configs/settings.py:12.
+#   - there is no seed: the agent runs at temperature 1.0 and nothing calls
+#     random.seed, so the run is NOT reproducible. Do not claim otherwise.
 tasks:
   - name: shopping
     env_name: webshop
     task_category: all
-    # Full "all" scope is 150 tasks (30 per category x 5 categories) x 6
-    # steps each; at ~1-1.5 min/step observed on a live run, one memory
-    # config alone would take hours and the full 6-config grid multiple
-    # days. raw_cosine was run once at task_file_limit=3 (validated the
-    # full pipeline end to end, including a category-boundary transition)
-    # then stopped after 2/5 categories per user direction. Remaining 5
-    # configs run at 1 task/category for a faster, noisier comparative
-    # pass across all 6 configs on one task type (shopping only).
-    task_file_limit: 1
+    # This is tasks PER CATEGORY, and there are 5 categories, so effective
+    # n per grid cell = 5 x this value.
+    #
+    # Set to 30 => n=150 per cell (the full "all" scope), 2250 tasks total.
+    # Measured cost: median 100s/step x 6 steps = ~10 min/task (derived from
+    # 378 real step transitions in the pre-fix artifacts), so ~6-7 days
+    # wall-clock on 3 parallel lanes -- the hybrid lane is the long pole
+    # since it makes an extra LLM call per query.
+    #
+    # Do NOT lower this to save time. It was 1 (n=5) during earlier
+    # exploratory passes, which is statistically unusable for the actual
+    # study: at n=5 a cell's success rate carries a standard error of ~22
+    # percentage points, so no ranking among the 15 cells is distinguishable
+    # from noise. n=150 gives ~4pp, and a pairwise minimum detectable
+    # difference of ~16pp -- the first setting at which the 5-15pp effects
+    # this study is chasing are detectable at all. If compute binds, cut
+    # CELLS, not sample size.
+    task_file_limit: 30
   - name: search
     env_name: browsecomp-plus
     # NOTE: the real MemoryArena run_search.py requires task_specific.query_ids

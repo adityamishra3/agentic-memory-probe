@@ -36,7 +36,13 @@ uv run python scripts/generate_memoryarena_configs.py
 #   MEMORYARENA_GRID_SYSTEMS="raw_bm25 extracted_cosine" MEMORYARENA_GRID_TASKS="shopping" bash scripts/run_all.sh
 # Defaults now cover the full Phase B 15-system (5 write x 3 retrieval) x 2-task grid.
 GRID_SYSTEMS="${MEMORYARENA_GRID_SYSTEMS:-raw_cosine raw_bm25 raw_hybrid extracted_cosine extracted_bm25 extracted_hybrid summarized_cosine summarized_bm25 summarized_hybrid hierarchical_cosine hierarchical_bm25 hierarchical_hybrid structured_cosine structured_bm25 structured_hybrid}"
-GRID_TASKS="${MEMORYARENA_GRID_TASKS:-shopping search}"
+# `search` is deliberately NOT in this default. configs/base.yaml emits
+# `query_ids: all` as an unresolved placeholder, and run_search.py:264
+# iterates that string into ['a','l','l'], matches nothing in the ground
+# truth, and calls sys.exit(1) -- which, with check=True in src/runner.py
+# plus `set -e` above, kills the ENTIRE grid after the first cell. Re-add
+# only once query_ids is resolved to a concrete id list.
+GRID_TASKS="${MEMORYARENA_GRID_TASKS:-shopping}"
 
 for memory_system_name in $GRID_SYSTEMS; do
   for task in $GRID_TASKS; do

@@ -52,10 +52,26 @@ def _extract_task_metrics(raw_output: dict, task: str | None) -> tuple:
     return raw_output.get("num_tasks"), raw_output.get("num_task_success")
 
 
-def _iter_run_dirs(results_root: str):
+def _iter_run_dirs(results_root: str, latest_only: bool = True):
     """Yield (run_id, raw_output, config, memory_system_name, task, timestamp)
-    for every complete run dir under results_root. Shared by aggregate() and
-    aggregate_per_task() so run_id/task/timestamp parsing isn't duplicated."""
+    for complete run dirs under results_root. Shared by aggregate() and
+    aggregate_per_task() so run_id/task/timestamp parsing isn't duplicated.
+
+    With `latest_only` (the default), yields only the most recent run dir per
+    (memory_system_name, task). A config that was re-run -- after a crash, a
+    parameter change, or a bug fix -- leaves MULTIPLE timestamped dirs behind,
+    and yielding all of them made aggregate_per_task() emit the same
+    (memory_system_name, task_id) once PER RUN, with different
+    `overall_success` values from different code revisions. Any mean or CI
+    computed over that output silently averaged incompatible runs together,
+    weighted by however many times each config happened to be re-run. Pass
+    latest_only=False only to deliberately inspect run history.
+
+    Selection is by the run_id's trailing timestamp (time_ns from
+    src/runner.py's make_run_dir), which sorts correctly as a string since
+    it is fixed-width and zero-padded; dirs with an unparseable run_id fall
+    back to mtime so they are never silently dropped."""
+    candidates = {}
     for run_dir in sorted(Path(results_root).iterdir()):
         if not run_dir.is_dir():
             continue
@@ -74,7 +90,33 @@ def _iter_run_dirs(results_root: str):
         parts = run_id.rsplit("_", 2)
         task = config.get("task") or (parts[1] if len(parts) == 3 else None)
         timestamp = parts[2] if len(parts) == 3 else None
-        yield run_id, raw_output, config, memory_system_name, task, timestamp
+        record = (run_id, raw_output, config, memory_system_name, task, timestamp)
+
+        if not latest_only:
+            yield record
+            continue
+
+        # Sort key: parsed timestamp when available, else mtime as a string of
+        # comparable magnitude. Never compare None against a real timestamp.
+        sort_key = timestamp if timestamp is not None else str(int(run_dir.stat().st_mtime * 1e9))
+        key = (memory_system_name, task)
+        existing = candidates.get(key)
+        if existing is None or sort_key > existing[0]:
+            candidates[key] = (sort_key, record)
+
+    if latest_only:
+        skipped = 0
+        for run_dir in Path(results_root).iterdir():
+            if run_dir.is_dir() and (run_dir / "raw_output.json").exists():
+                skipped += 1
+        skipped -= len(candidates)
+        if skipped > 0:
+            print(
+                f"[aggregate: using latest run per config; ignored {skipped} "
+                f"superseded run dir(s). Pass latest_only=False to include them.]"
+            )
+        for _key, (_sort_key, record) in sorted(candidates.items(), key=lambda kv: str(kv[0])):
+            yield record
 
 
 def aggregate(results_root: str) -> list[dict]:

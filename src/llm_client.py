@@ -75,6 +75,18 @@ class ContentFilteredError(RuntimeError):
     a filtered conflict-resolution call as ADD rather than crashing)."""
 
 
+class EmptyCompletionError(RuntimeError):
+    """Raised when a call returns HTTP 200 with empty content even after
+    EMPTY_COMPLETION_RETRIES budget doublings.
+
+    Treated as transient (retried with backoff) rather than returned as "".
+    Returning empty content was silently harmful and asymmetrically so:
+    `summarized` stored the empty string, `get_embedding("")` produced a
+    zero vector, and the resulting entry could never be retrieved by cosine
+    -- the session's content was lost with no exception and no counter --
+    while the JSON strategies raised JSONDecodeError on the same event."""
+
+
 def _is_content_filter_error(exc: Exception) -> bool:
     return isinstance(exc, BadRequestError) and getattr(exc, "code", None) == "content_filter"
 
@@ -266,7 +278,7 @@ def llm_call(
     temperature: Optional[float] = 0.0,
     max_tokens: int = 2048,
     json_mode: bool = False,
-    max_retries: int = 1,
+    max_retries: int = 5,
     reasoning_effort: Optional[str] = "low",
 ) -> str:
     """Single LLM call. `temperature` is logged and passed through to the API
@@ -286,7 +298,29 @@ def llm_call(
     As a second line of defense (e.g. a genuinely long/complex session even
     at low effort), retrying with a doubled token budget still kicks in
     below (up to EMPTY_COMPLETION_RETRIES times) whenever content comes back
-    empty."""
+    empty.
+
+    `max_retries` covers TRANSIENT API failures (429 rate limits, 5xx,
+    timeouts) with exponential backoff. It defaults to 5 rather than Memory
+    Probe's 1 (docs/memory-probe-main/llm_client.py:41) deliberately: Memory
+    Probe ran a short QA loop where a raised exception was cheap, whereas
+    this project's multi-day agentic grid crashes the whole run on an
+    unhandled error. Critically, retry exposure is NOT uniform across the
+    grid -- `raw` makes zero write-time LLM calls while extracted /
+    structured / hierarchical make 1+N per chunk, and `hybrid` makes one per
+    query -- so a low retry ceiling silently biases against exactly the
+    strategies the study is measuring. See docs/010-paper-notes.md.
+
+    Content-filter rejections are NOT retried (identical prompt, identical
+    outcome) -- they raise ContentFilteredError immediately so callers can
+    run their own fallback.
+
+    An empty completion that survives EMPTY_COMPLETION_RETRIES is treated as
+    a transient error rather than returned as "": returning empty content
+    caused `summarized` to silently store a zero-vector entry that cosine
+    retrieval can never surface (session content lost, no exception, no
+    counter), while the JSON strategies crashed on it. Same root cause, two
+    different silent biases."""
     fixed_temperature = _requires_default_temperature(model)
     logged_temperature = "default(1)" if fixed_temperature else temperature
     print(f"[llm_call: model={model} temperature={logged_temperature}]", end=" ", flush=True)
@@ -337,7 +371,12 @@ def llm_call(
                         flush=True,
                     )
                     budget *= 2
-            return content
+            # Exhausted the empty-content budget. Fall through to the retry
+            # path instead of returning "" -- see docstring.
+            raise EmptyCompletionError(
+                f"empty content after {EMPTY_COMPLETION_RETRIES} attempts "
+                f"at max_completion_tokens={budget}"
+            )
         except Exception as e:
             if _is_content_filter_error(e):
                 # Retrying an identical prompt just gets filtered again --
@@ -345,7 +384,14 @@ def llm_call(
                 # own fallback logic runs instead of burning retries.
                 raise ContentFilteredError(str(e)) from e
             if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)
+                delay = 2 ** attempt
+                print(
+                    f"[llm_call: {type(e).__name__} on attempt {attempt + 1}/"
+                    f"{max_retries}, retrying in {delay}s]",
+                    end=" ",
+                    flush=True,
+                )
+                time.sleep(delay)
             else:
                 raise e
 

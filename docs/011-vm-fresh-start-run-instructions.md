@@ -1,0 +1,264 @@
+# VM Run Instructions — Fresh Start (2026-07-25)
+
+Handoff for the agent/operator managing the Azure B4ms VM. Read this fully
+before touching anything.
+
+## Why this exists
+
+An implementation-parity audit (see `docs/010-paper-notes.md`) found four
+deviations from the Memory Probe reference implementation and five
+run-plumbing blockers. The parity fixes change the prompt envelope sent to
+the agent for **every** config, so **all previously computed results are
+from a different experimental condition and cannot be mixed with new
+ones.**
+
+### THIS SUPERSEDES `docs/009` ON ONE POINT
+
+`docs/009-azure-vm-migration-handoff.md:92-97` says transferring
+`third_party/MemoryArena/results/` is "critical for NOT losing progress"
+and warns "if this isn't transferred, the VM will think nothing is already
+done."
+
+**That advice is now inverted. We WANT the VM to think nothing is done.**
+Prior results must NOT be reused. Everything else in `docs/009` (VM spec,
+secrets handling, the ~630MB data transfer, disable auto-shutdown, not a
+Spot VM) still stands.
+
+## Step 0 — BLOCKER: confirm the fixes are in the code you're running
+
+All nine fixes (four parity + five blocker) are committed alongside this
+document, so a clean `git pull` should satisfy every check below. Run them
+anyway — a stale checkout is the single most likely way to waste a week of
+compute.
+
+```bash
+# Parity fixes (should all print a match)
+grep -n "pool_multiplier: int = 3" src/retrieval/hybrid_reranker.py
+grep -n "CANDIDATE_PREVIEW_CHARS = 200" src/retrieval/hybrid_reranker.py
+grep -n "Only return IDs that are actually relevant" src/retrieval/hybrid_reranker.py
+grep -n "<memory>" src/adapters/pluggable_memory_system.py
+
+# Blocker fixes
+grep -n "max_retries: int = " src/llm_client.py     # must be 5, NOT 1
+grep -n '"resume": False' scripts/generate_memoryarena_configs.py
+grep -n "task_file_limit" configs/base.yaml        # must be 30, NOT 1
+grep -n "GRID_TASKS" scripts/run_all.sh            # must NOT contain "search"
+```
+
+If any check fails, **stop and report back** — do not attempt to fix them
+yourself, they were specified deliberately and the exact values matter.
+
+Then confirm the suite passes:
+```bash
+uv run pytest tests/ -q     # expect: 67 passed, 3 skipped
+```
+The 3 skips are live-API tests needing `OPENAI_API_KEY`; that's expected.
+
+## Step 1 — Fresh start: ARCHIVE, do not delete
+
+Two result trees carry pre-fix state. Both must be moved out of the way.
+**Archive rather than `rm`** — they are evidence for the paper's provenance
+record and for the cost analysis.
+
+```bash
+TS=$(date +%Y%m%d_%H%M%S)
+mkdir -p archive/prefix_${TS}
+
+# 1. MemoryArena's per-task results -- this is what `resume` reads.
+#    79 per-task result files + ~1073 trajectory artifacts across all 15 configs.
+mv third_party/MemoryArena/results/shopping archive/prefix_${TS}/memoryarena_results_shopping
+
+# 2. Our own run dirs -- 4-7 stale dirs per config, which the aggregator
+#    would otherwise double-count.
+mv results archive/prefix_${TS}/results
+mkdir -p results
+```
+
+Do **NOT** move or delete:
+- `logs/usage/*.jsonl` — cost/usage history must stay continuous across the
+  whole project (see `docs/006`). Append-only, safe to keep.
+- `third_party/MemoryArena/data/` — the ~630MB catalog. Expensive to rebuild.
+- `.env` — secrets.
+
+Confirm the archive worked and the resume source is genuinely gone:
+```bash
+ls archive/prefix_${TS}/
+test ! -d third_party/MemoryArena/results/shopping && echo "resume source cleared OK"
+```
+
+## Step 2 — Regenerate configs
+
+The generator writes into `third_party/MemoryArena/configs/web_shopping_configs/`.
+Those files are generated output, not vendored source, and `git status`
+showing them modified is normal.
+
+```bash
+uv run python scripts/generate_memoryarena_configs.py
+uv run python -c "
+import json,glob,os
+ours=[f for f in glob.glob('third_party/MemoryArena/configs/web_shopping_configs/*.json')
+      if os.path.basename(f).rsplit('.',1)[0].rsplit('_',1)[-1] in ('cosine','bm25','hybrid')
+      and os.path.basename(f).count('_')==1]
+bad=[]
+for f in sorted(ours):
+    ts=json.load(open(f))['task_specific']
+    if ts.get('resume') is not False or ts.get('task_file_limit')!=30:
+        bad.append((os.path.basename(f), ts.get('resume'), ts.get('task_file_limit')))
+print('our configs:',len(ours),'(expect 15)')
+print('NONCOMPLIANT:',bad,'(expect [])')
+"
+```
+Must print `our configs: 15` and `NONCOMPLIANT: []`. If not, stop and report.
+
+Do **not** simply `grep '"resume": true'` across that directory — 13 of
+MemoryArena's own vendored baseline configs (`bm25.json`, `letta.json`,
+`mem0.json`, `long_context-*.json`, …) legitimately have `resume: true` and
+we never run them. The check above filters to only our 15
+`<write_strategy>_<retrieval_method>.json` files.
+
+## Step 3 — Sanity-check Azure routing before committing days of compute
+
+Per `docs/009:128-133`, network behavior can differ on a fresh VM. Run one
+chat + one embedding call and confirm `azure: true` appears in the usage
+log:
+
+```bash
+uv run python -c "
+from src.llm_client import llm_call, get_embedding
+print(llm_call('Reply with the single word OK.')[:40])
+print('embedding dims:', len(get_embedding('smoke test')))
+"
+tail -2 logs/usage/*.jsonl
+```
+
+## Step 4 — Launch
+
+Use the **parallel** runner, not `scripts/run_all.sh`. The parallel runner
+already defaults `MEMORYARENA_LANE_TASKS` to `shopping` only, so it is
+immune to the broken `search`/`query_ids: all` path.
+
+```bash
+tmux new -s grid    # or nohup -- the run must survive SSH disconnect
+uv run bash scripts/run_all_parallel.sh
+```
+
+### RAM is the binding constraint — check before trusting 3 lanes
+
+The default is **3 lanes** (5 configs each, split by retrieval method:
+cosine / bm25 / hybrid). But `scripts/run_all_parallel.sh:20-25` warns that
+>2-3 concurrent lanes risked swap-thrashing on the old 15GB machine, and
+the B4ms has only 16GB. Each lane loads its own filtered WebShop catalog.
+
+**Watch `free -h` for the first 30 minutes.** If available RAM drops below
+~2GB or `si/so` in `vmstat 5` goes non-zero, kill it and drop to 2 lanes:
+
+```bash
+MEMORYARENA_LANES="raw_cosine extracted_cosine summarized_cosine hierarchical_cosine structured_cosine raw_bm25 extracted_bm25 summarized_bm25 hierarchical_bm25 structured_bm25;raw_hybrid extracted_hybrid summarized_hybrid hierarchical_hybrid structured_hybrid" \
+  uv run bash scripts/run_all_parallel.sh
+```
+
+Swap-thrashing is worse than a slower run: it inflates per-step latency
+several-fold, which corrupts the latency numbers the paper's cost-benefit
+section depends on.
+
+### Expected wall clock
+
+Measured from 378 real step transitions in the pre-fix artifacts: median
+**100s/step**, ~10 min per 6-step task. At `task_file_limit: 30` (n=150 per
+cell, 2250 tasks total):
+
+- 3 lanes: **~5 days**, but this is optimistic — see below.
+- 2 lanes: **~8 days**.
+
+**The hybrid lane is the long pole.** Lane 2 holds all five hybrid configs,
+and hybrid makes one extra LLM call per query that cosine/bm25 don't. Total
+wall clock equals the slowest lane, so budget **6-7 days** for 3 lanes.
+Expect lanes 0 and 1 to finish well before lane 2; that's normal, not a
+hang.
+
+## Step 5 — Monitoring
+
+```bash
+tail -f /tmp/lane_0_run.log      # also lane_1, lane_2
+free -h; vmstat 5 3              # RAM + swap
+ls results | wc -l               # completed run dirs (expect 15 at the end)
+```
+
+### Things that mean STOP and report
+
+1. **Any lane exits non-zero.** The launcher prints
+   `One or more lanes failed`. Do not aggregate results from a failed lane.
+2. **Repeated rerank-fallback messages** (`hybrid_reranker: ... falling
+   back to pool order`). A few are expected and are logged deliberately so
+   the rate can be reported in the paper. A *flood* means the retry/backoff
+   is inadequate and hybrid's numbers are being degraded — report the
+   count, don't silently continue.
+3. **`ContentFilteredError` bursts.** Known Azure behavior (see
+   `docs/008`), already handled, but the frequency must be reported.
+4. **Per-step latency drifting well above ~100s median.** Usually swap
+   pressure or Azure throttling.
+
+### Do NOT do these
+
+- Do **not** re-enable `resume`, or restore the archived results, to "save
+  time" after a crash. If a config crashes partway, its completed tasks are
+  still valid (each task has a fresh isolated memory store), but you must
+  report which config crashed and at what task count so the mixture can be
+  handled deliberately rather than silently.
+- Do **not** run `scripts/run_all.sh` — its `GRID_TASKS` default includes
+  the broken `search` task, which `sys.exit(1)`s and kills the whole grid.
+- Do **not** lower `task_file_limit` to make it finish faster. At n=5 the
+  entire 15-cell comparison is statistically meaningless (±22pp per cell)
+  and the compute would be wasted. If time pressure appears, drop *cells*,
+  not sample size — and ask first.
+- Do **not** `git commit` the generated
+  `third_party/MemoryArena/configs/web_*_configs/*.json` churn.
+
+## Step 6 — On completion
+
+```bash
+uv run python scripts/aggregate_results.py results
+```
+
+**Verify the aggregation is not double-counting** before trusting it — each
+`(memory_system_name, task_id)` pair must appear exactly once in
+`results/aggregated_per_task.json`:
+
+```bash
+uv run python -c "
+import json,collections
+d=json.load(open('results/aggregated_per_task.json'))
+rows=d if isinstance(d,list) else d.get('rows',d)
+c=collections.Counter((r['memory_system_name'],r['task_id']) for r in rows)
+dupes={k:v for k,v in c.items() if v>1}
+print('rows:',len(rows),'unique:',len(c),'DUPLICATES:',len(dupes))
+print(list(dupes.items())[:5])
+"
+```
+If `DUPLICATES` is non-zero, the aggregator is mixing run dirs — report it,
+do not hand-edit the output.
+
+Then report back with:
+- `results/aggregated.json` and `results/aggregated_per_task.json`
+- Total cost from `logs/usage/*.jsonl`
+- Per-cell task counts (must be 150 each; anything less means a crash)
+- The rerank-fallback and content-filter counts
+- Observed median per-step latency, for the paper's cost-benefit section
+
+## Known limitations to carry into the write-up
+
+Not bugs — disclose, don't fix:
+
+1. **The run is not reproducible.** The agent runs at temperature 1.0 and
+   nothing calls `random.seed`. `SEED`/`seed.txt` control nothing. Do not
+   claim seeded reproducibility.
+2. **Run-to-run variance is unmeasured** with one run per cell, and is
+   fully conflated with between-cell differences. Consider one replicate
+   cell (~8h) to quantify it — ask before spending the compute.
+3. **Only `raw` stores uncompressed observations**, so it is the only
+   strategy exposed to very long entries. The fraction of per-turn entries
+   exceeding 2048 tokens is still unmeasured; capturing it needs
+   `--save-trajectories`.
+4. Results are **not comparable to MemoryArena's Table 3** BM25 /
+   Text-Embedding-3-Small columns — different top_k, tokenization, score
+   handling, and chunk granularity. See `docs/010-paper-notes.md`.

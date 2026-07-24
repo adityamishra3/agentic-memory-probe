@@ -101,12 +101,21 @@ def test_reasoning_effort_omitted_for_gpt_4_1(monkeypatch):
 
 
 def test_gives_up_after_empty_completion_retries_exhausted(monkeypatch):
+    """Persistent empty content now RAISES rather than returning "".
+
+    Previously this returned "", which was silently harmful and
+    asymmetrically so: `summarized` stored the empty string, get_embedding("")
+    produced a zero vector, and the entry could never be retrieved by cosine
+    -- losing the session's content with no exception and no counter -- while
+    the JSON strategies crashed on the same event. max_retries=1 keeps this
+    focused on the empty-content loop rather than the transient-retry loop.
+    """
     fake_client = _FakeClient([_response(""), _response("")])
     monkeypatch.setattr(llm_client, "_get_client", lambda: fake_client)
 
-    result = llm_client.llm_call("prompt", max_tokens=100)
+    with pytest.raises(llm_client.EmptyCompletionError):
+        llm_client.llm_call("prompt", max_tokens=100, max_retries=1)
 
-    assert result == ""
     assert len(fake_client.chat.completions.calls) == llm_client.EMPTY_COMPLETION_RETRIES
 
 
@@ -204,3 +213,82 @@ def test_llm_call_raises_content_filtered_error_immediately_no_retry(monkeypatch
 
     # No retry -- exactly one API call attempted, not up to max_retries=3.
     assert len(fake_client.chat.completions.calls) == 1
+
+
+class _SequencedCompletions:
+    """Fake completions whose `create` walks a list of either exceptions to
+    raise or responses to return, so transient-failure-then-recovery can be
+    exercised deterministically."""
+
+    def __init__(self, script):
+        self._script = list(script)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        item = self._script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _SequencedClient:
+    def __init__(self, script):
+        self.chat = SimpleNamespace(completions=_SequencedCompletions(script))
+
+
+class _Transient(Exception):
+    """Stand-in for a 429/5xx/timeout -- anything not a content filter."""
+
+
+def test_transient_error_is_retried_with_backoff(monkeypatch):
+    """Regression test: max_retries defaulted to 1, and the guard
+    `attempt < max_retries - 1` made that ZERO retries on any 429/5xx.
+
+    Retry exposure is asymmetric across the grid -- `raw` makes no write-time
+    LLM calls while extracted/structured/hierarchical make 1+N per chunk and
+    hybrid makes one per query -- so a zero-retry ceiling silently biased
+    results against exactly the strategies under study."""
+    client = _SequencedClient([
+        _Transient("simulated 429"),
+        _Transient("simulated 500"),
+        _response("recovered"),
+    ])
+    sleeps = []
+    monkeypatch.setattr(llm_client, "_get_client", lambda: client)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: sleeps.append(s))
+
+    assert llm_client.llm_call("hi") == "recovered"
+    assert len(client.chat.completions.calls) == 3
+    assert sleeps == [1, 2], f"expected exponential backoff, got {sleeps}"
+
+
+def test_transient_error_eventually_raises(monkeypatch):
+    client = _SequencedClient([_Transient("persistent 500")] * 3)
+    monkeypatch.setattr(llm_client, "_get_client", lambda: client)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
+
+    with pytest.raises(_Transient):
+        llm_client.llm_call("hi", max_retries=3)
+    assert len(client.chat.completions.calls) == 3
+
+
+def test_default_max_retries_is_not_one():
+    """Pins the fix itself: max_retries=1 is a silent zero-retry config."""
+    import inspect
+
+    default = inspect.signature(llm_client.llm_call).parameters["max_retries"].default
+    assert default >= 4, f"max_retries default regressed to {default}"
+
+
+def test_empty_completion_is_retried_as_transient(monkeypatch):
+    """A persistent empty completion escalates through the transient-retry
+    loop (EMPTY_COMPLETION_RETRIES inner attempts per outer attempt) and
+    surfaces as EmptyCompletionError rather than an empty string."""
+    client = _SequencedClient([_response("")] * (2 * llm_client.EMPTY_COMPLETION_RETRIES))
+    monkeypatch.setattr(llm_client, "_get_client", lambda: client)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
+
+    with pytest.raises(llm_client.EmptyCompletionError):
+        llm_client.llm_call("hi", max_retries=2)
+    assert len(client.chat.completions.calls) == 2 * llm_client.EMPTY_COMPLETION_RETRIES

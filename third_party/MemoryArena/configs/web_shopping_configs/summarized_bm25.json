@@ -24,7 +24,7 @@
       "restart_upstream_env": false,
       "upstream_launch_module": "env.env_systems.web_shopping_env.runtime.service.launch_lite",
       "upstream_webshop_data_root": "data/shopping",
-      "upstream_limit_goals": 1,
+      "upstream_limit_goals": 30,
       "upstream_ready_timeout": 6000,
       "reuse_env": true,
       "env_id_cache_file": ".env_id_cache_{port}_memoryarena_shopping.json",
@@ -37,10 +37,10 @@
   },
   "task_specific": {
     "task_category": "all",
-    "task_file_limit": 1,
+    "task_file_limit": 30,
     "max_steps": 12,
     "split_steps": true,
-    "resume": true,
+    "resume": false,
     "include_history": false
   },
   "output": {
