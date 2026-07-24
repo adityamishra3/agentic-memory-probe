@@ -232,13 +232,34 @@ Ports do not collide at 15 lanes (`8000+10i` / `8001+10i` / `36004+10i`).
 `sleep 30` between lanes, or launch in two waves, to flatten the spike. This
 costs nothing in wall clock.
 
-**Quota check (500k TPM / 500 RPM):** TPM has comfortable headroom -- our
-memory-side calls average ~693 tokens (measured over 51,495 records) and even
-the agent's much larger WebShop-observation prompts should leave TPM at well
-under half the limit. RPM is the tighter one: embedding calls outnumber chat
-calls ~2.5:1 in the log, so requests accumulate faster than tokens. Watch for
-`[llm_call: ... retrying in Ns]` lines; a steady stream means you are
-request-throttled, and that biases the strategies making the most calls.
+**Quota check.** Two separate deployments:
+`chat = 500 RPM / 500k TPM`, `embeddings = 3,000 RPM / 500k TPM`.
+
+Measured from 474 real episode artifacts: the agent makes **6.3 LLM calls
+per step** (median 4, p90 13, max 21) at **~3,952 prompt tokens/call**
+(median 3,216, p90 8,283). At ~100s/step that is ~3.8 agent calls/min/lane.
+
+| | 12 lanes | 15 lanes |
+|---|---|---|
+| chat RPM (agent + memory-side) | ~80 | ~100 (20% of 500) |
+| chat TPM | ~190k | ~240k (48% of 500k) |
+
+Embeddings are on their own deployment (~110 RPM vs 3,000), so they never
+consume chat RPM -- an earlier draft of this doc wrongly flagged RPM as the
+tight constraint on that basis. **TPM on the chat deployment is the binding
+side, at roughly half quota at 15 lanes.**
+
+Bursts are the real exposure: at p90 (13 calls/step x 8.3k tokens) with lanes
+synchronized you would transiently exceed 500k TPM. Backoff absorbs short
+bursts, and staggering the starts desynchronizes lanes so they burst less in
+lockstep.
+
+**If a lane dies with a 429-ish traceback, that is a quota signal, not a
+code bug.** Hybrid degrades gracefully (rerank falls back to pool order), but
+the write strategies deliberately do NOT have a fallback -- silently storing
+something other than what the strategy specifies would corrupt the experiment
+invisibly, so they fail loudly instead. Drop to 10-12 lanes and restart that
+config; with `resume: False` you lose only that config, not the grid.
 
 ### RAM is the remaining gate — verify empirically
 
