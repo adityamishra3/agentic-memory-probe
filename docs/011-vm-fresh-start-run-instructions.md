@@ -77,9 +77,15 @@ mkdir -p results
 ```
 
 Do **NOT** move or delete:
-- `logs/usage/*.jsonl` — cost/usage history must stay continuous across the
-  whole project (see `docs/006`). Append-only, safe to keep.
-- `third_party/MemoryArena/data/` — the ~630MB catalog. Expensive to rebuild.
+- `results/usage_log.jsonl` — cost/usage history must stay continuous across
+  the whole project (see `docs/006`). Append-only, safe to keep. NOTE: Step 1
+  moves `results/` aside, so move this file back afterwards:
+  `cp archive/prefix_${TS}/results/usage_log.jsonl results/ 2>/dev/null || true`
+- `third_party/MemoryArena/data/` — ~6GB including the 5.28GB
+  `product_catalog/`. Expensive to rebuild and re-transfer.
+- `third_party/MemoryArena/data/shopping/product_catalog/.cache/` — the
+  warmed catalog pickle from Step 3b. Deleting it forces a full 5.28GB
+  re-parse.
 - `.env` — secrets.
 
 Confirm the archive worked and the resume source is genuinely gone:
