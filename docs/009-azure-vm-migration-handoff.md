@@ -231,3 +231,30 @@ size reliably; ~150-400 tasks/condition would be needed for that
 specifically) and the real time/cost math (30/category ≈ 2250 total grid
 tasks ≈ ~24-25 days even at 2-3 lanes, ~$94 estimated Azure OpenAI cost
 extrapolated from real per-task spend so far).
+
+---
+
+## CORRECTION (2026-07-25): the data-transfer list above is INCOMPLETE
+
+Two errors in this document, found while auditing a fresh-start run. See
+`docs/011-vm-fresh-start-run-instructions.md` for the full corrected
+procedure.
+
+1. **`data/shopping/product_catalog/` (5.28GB, 67 files) is missing from
+   the required list, and IS required.** It feeds
+   `env/env_systems/web_shopping_env/runtime/reward_helpers.py` and
+   `compute_reward.py` -- i.e. **task scoring**, not just the environment.
+   It also cannot be subsetted: `webshop_plus_client.py:914-924` calls
+   `select_catalog_files(...)`, which returned `None` for all 150 task
+   files when tested, and `load_catalog` then falls back to loading every
+   `*.json` in the directory (`reward_helpers.py:39-43`). Missing files do
+   not raise -- they silently produce incomplete ASIN lookups and corrupt
+   scores. **The real transfer requirement is ~6GB, not the ~630MB stated
+   above.**
+
+2. **The "critical for NOT losing progress" advice about transferring
+   `third_party/MemoryArena/results/` is now INVERTED.** That guidance
+   assumed `resume: True` was desirable. Prior results predate a change to
+   the prompt envelope sent to the agent, so reusing them would make every
+   grid cell a silent mixture of two experimental conditions. `resume` is
+   now `False` and the prior results must be archived, not restored.

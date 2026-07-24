@@ -21,8 +21,10 @@ done."
 
 **That advice is now inverted. We WANT the VM to think nothing is done.**
 Prior results must NOT be reused. Everything else in `docs/009` (VM spec,
-secrets handling, the ~630MB data transfer, disable auto-shutdown, not a
-Spot VM) still stands.
+secrets handling, disable auto-shutdown, not a Spot VM) still stands --
+EXCEPT its data-transfer list, which is incomplete: see Step 3b. The real
+requirement is ~6GB, not ~630MB, because `data/shopping/product_catalog/`
+(5.28GB) is required for SCORING and `docs/009` omits it.
 
 ## Step 0 — BLOCKER: confirm the fixes are in the code you're running
 
@@ -128,8 +130,67 @@ from src.llm_client import llm_call, get_embedding
 print(llm_call('Reply with the single word OK.')[:40])
 print('embedding dims:', len(get_embedding('smoke test')))
 "
-tail -2 logs/usage/*.jsonl
+tail -2 results/usage_log.jsonl
 ```
+
+Note: the usage log is `results/usage_log.jsonl`
+(`src/llm_client.py:109`, overridable via `LLM_USAGE_LOG_PATH`), NOT
+`logs/usage/*.jsonl`. Also, `src/llm_client.py` deliberately does not call
+`load_dotenv()` itself (only real entrypoints do, so that importing it
+doesn't require a `.env`) — an inline `python -c` smoke test must call it
+first:
+```bash
+uv run python -c "
+from dotenv import load_dotenv; load_dotenv()
+from src.llm_client import llm_call, get_embedding
+print(llm_call('Reply with the single word OK.')[:40])
+print('embedding dims:', len(get_embedding('smoke test')))
+"
+```
+
+## Step 3b — MANDATORY: warm the product-catalog cache BEFORE launching lanes
+
+`docs/009`'s data-transfer list is **incomplete**: it omits
+`data/shopping/product_catalog/` entirely (**5.28GB across 67 files**), so
+its "~630MB" figure is wrong. That directory is genuinely required — it
+feeds `reward_helpers.py` / `compute_reward.py`, i.e. **task scoring**, not
+just the environment. Transfer all of it.
+
+It cannot safely be subsetted. `webshop_plus_client.py:914-924` calls
+`select_catalog_files(...)`, and when that returns `None` — which it did for
+all 150 task files when checked locally — `load_catalog` falls back to
+`sorted(catalog_dir.glob("*.json"))` (`reward_helpers.py:39-43`), i.e. every
+file in the directory. A missing file does not crash; it silently yields
+incomplete ASIN→category/name lookups, which would corrupt **scores**.
+
+**The launch hazard:** `load_catalog` caches its result as a pickle under
+`product_catalog/.cache/catalog_<sha>.pkl`, guarded by a lock with only a
+**30-second** timeout (`reward_helpers.py:99-110`). Parsing 5.28GB of JSON
+takes far longer than 30s. So if three lanes start cold and simultaneously,
+they can all miss the cache, time out on the lock, and parse the full
+catalog **concurrently** — the most likely trigger for the exact
+swap-thrashing failure documented in `docs/002-phase-a-progress.md` item 5.
+
+So warm it **once, single-process**, and confirm the pickle exists before
+launching anything parallel:
+
+```bash
+ls third_party/MemoryArena/data/shopping/product_catalog/*.json | wc -l   # expect 67
+uv run python -c "
+import sys; sys.path.insert(0,'third_party/MemoryArena')
+from pathlib import Path
+from env.env_systems.web_shopping_env.runtime.reward_helpers import load_catalog
+c = load_catalog(Path('third_party/MemoryArena/data/shopping/product_catalog'))
+print('catalog warmed: asins=', len(c.category_by_asin))
+"
+ls -la third_party/MemoryArena/data/shopping/product_catalog/.cache/
+```
+Expect a `catalog_<sha>.pkl`. This may take several minutes and a lot of
+RAM — run it with nothing else competing, and watch `free -h`. Once the
+pickle exists, all lanes load it instantly instead of re-parsing 5.28GB.
+
+If `asins=0` or no pickle appears, **stop and report** — scoring would be
+silently wrong.
 
 ## Step 4 — Launch
 
