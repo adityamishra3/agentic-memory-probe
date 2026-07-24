@@ -209,12 +209,38 @@ tmux new -s grid    # or nohup -- the run must survive SSH disconnect
 uv run bash scripts/run_all_parallel.sh
 ```
 
-### RAM is the binding constraint — check before trusting 3 lanes
+### Lane count: prefer 15 lanes (one config each) on a 64GB box
 
-The default is **3 lanes** (5 configs each, split by retrieval method:
-cosine / bm25 / hybrid). But `scripts/run_all_parallel.sh:20-25` warns that
->2-3 concurrent lanes risked swap-thrashing on the old 15GB machine, and
-the B4ms has only 16GB. Each lane loads its own filtered WebShop catalog.
+`scripts/run_all_parallel.sh`'s 3-lane default and its RAM warning were
+written for a 15GB machine. On 64GB, prefer **15 lanes, one config each**:
+
+```bash
+MEMORYARENA_LANES="raw_cosine;raw_bm25;raw_hybrid;extracted_cosine;extracted_bm25;extracted_hybrid;summarized_cosine;summarized_bm25;summarized_hybrid;hierarchical_cosine;hierarchical_bm25;hierarchical_hybrid;structured_cosine;structured_bm25;structured_hybrid"   uv run bash scripts/run_all_parallel.sh
+```
+
+Why 15 rather than 12: wall clock equals the SLOWEST lane. With 12 lanes,
+15 configs split unevenly -- 3 lanes get 2 configs and 9 get 1 -- so you
+wait ~50h for a double lane while 9 lanes idle after ~25h. At 15 lanes every
+lane holds exactly one config: **~25h (~1 day)**, no straggler, and the five
+hybrid configs get their own lanes so hybrid's extra per-query LLM call stops
+being a long pole.
+
+Ports do not collide at 15 lanes (`8000+10i` / `8001+10i` / `36004+10i`).
+
+**Stagger the launches.** The launcher starts every lane in a tight loop, so
+15 simultaneous WebShop catalog bootstraps peak at the same instant. Insert a
+`sleep 30` between lanes, or launch in two waves, to flatten the spike. This
+costs nothing in wall clock.
+
+**Quota check (500k TPM / 500 RPM):** TPM has comfortable headroom -- our
+memory-side calls average ~693 tokens (measured over 51,495 records) and even
+the agent's much larger WebShop-observation prompts should leave TPM at well
+under half the limit. RPM is the tighter one: embedding calls outnumber chat
+calls ~2.5:1 in the log, so requests accumulate faster than tokens. Watch for
+`[llm_call: ... retrying in Ns]` lines; a steady stream means you are
+request-throttled, and that biases the strategies making the most calls.
+
+### RAM is the remaining gate — verify empirically
 
 **Watch `free -h` for the first 30 minutes.** If available RAM drops below
 ~2GB or `si/so` in `vmstat 5` goes non-zero, kill it and drop to 2 lanes:

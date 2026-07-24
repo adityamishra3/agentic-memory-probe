@@ -292,3 +292,39 @@ def test_empty_completion_is_retried_as_transient(monkeypatch):
     with pytest.raises(llm_client.EmptyCompletionError):
         llm_client.llm_call("hi", max_retries=2)
     assert len(client.chat.completions.calls) == 2 * llm_client.EMPTY_COMPLETION_RETRIES
+
+
+def test_usage_record_includes_timestamp_and_optional_tag(monkeypatch, tmp_path):
+    """Cost must be ATTRIBUTABLE, not just totalled.
+
+    Without a timestamp the log is an undifferentiated append-only blob across
+    the project's entire history, so per-config cost -- which is what the
+    "does hybrid's extra LLM call pay for itself?" question actually needs --
+    cannot be recovered at all.
+    """
+    log_path = tmp_path / "usage_log.jsonl"
+    monkeypatch.setattr(llm_client, "USAGE_LOG_PATH", str(log_path))
+    monkeypatch.setenv("LLM_USAGE_TAG", "lane8000:raw_hybrid")
+    monkeypatch.setattr(llm_client, "_get_client", lambda: _FakeClient([_response("hi")]))
+
+    llm_client.llm_call("prompt", model="gpt-5-mini")
+
+    record = json.loads(log_path.read_text().strip().splitlines()[0])
+    assert record["tag"] == "lane8000:raw_hybrid"
+    # Parseable ISO-8601, timezone-aware.
+    from datetime import datetime
+    parsed = datetime.fromisoformat(record["ts"])
+    assert parsed.tzinfo is not None
+
+
+def test_usage_record_omits_tag_when_unset(monkeypatch, tmp_path):
+    log_path = tmp_path / "usage_log.jsonl"
+    monkeypatch.setattr(llm_client, "USAGE_LOG_PATH", str(log_path))
+    monkeypatch.delenv("LLM_USAGE_TAG", raising=False)
+    monkeypatch.setattr(llm_client, "_get_client", lambda: _FakeClient([_response("hi")]))
+
+    llm_client.llm_call("prompt", model="gpt-5-mini")
+
+    record = json.loads(log_path.read_text().strip().splitlines()[0])
+    assert "tag" not in record
+    assert "ts" in record

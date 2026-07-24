@@ -50,6 +50,7 @@ total in memory (which wouldn't span processes anyway).
 import json
 import os
 import time
+from datetime import datetime, timezone
 from typing import List, Optional
 
 from openai import BadRequestError, OpenAI
@@ -229,7 +230,17 @@ def _log_usage(kind: str, model: str, prompt_tokens: int = 0, completion_tokens:
         else:
             cost = (prompt_tokens / 1_000_000) * input_price + (completion_tokens / 1_000_000) * output_price
 
+        # `ts` and `tag` exist so cost can be ATTRIBUTED, not just totalled.
+        # Without them this log is an undifferentiated append-only blob across
+        # every run in the project's history: there is no way to separate one
+        # config's cost from another's, or a pre-fix run from a post-fix one.
+        # The paper's central question -- whether hybrid's extra LLM call per
+        # query pays for itself -- is a per-config cost comparison, so it is
+        # unanswerable without this. `ts` alone is sufficient (records can be
+        # aligned to a run by the timestamps on results/<run_id>/ dirs); `tag`
+        # makes it direct when set. Set LLM_USAGE_TAG per lane/config.
         record = {
+            "ts": datetime.now(timezone.utc).isoformat(),
             "kind": kind,
             "model": model,
             "azure": _using_azure(),
@@ -237,6 +248,9 @@ def _log_usage(kind: str, model: str, prompt_tokens: int = 0, completion_tokens:
             "completion_tokens": completion_tokens,
             "estimated_cost_usd": round(cost, 6),
         }
+        tag = os.getenv("LLM_USAGE_TAG")
+        if tag:
+            record["tag"] = tag
         os.makedirs(os.path.dirname(USAGE_LOG_PATH) or ".", exist_ok=True)
         with open(USAGE_LOG_PATH, "a") as f:
             f.write(json.dumps(record) + "\n")

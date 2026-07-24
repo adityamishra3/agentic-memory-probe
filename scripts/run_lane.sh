@@ -29,7 +29,16 @@ uv run python scripts/generate_memoryarena_configs.py \
   --memory-port "$MEMORY_PORT" --env-port "$ENV_PORT" --upstream-port "$UPSTREAM_PORT"
 
 echo "[lane $MEMORY_PORT] starting memory server on :$MEMORY_PORT and env server on :$ENV_PORT"
-MEMORYARENA_MEMORY_PORT="$MEMORY_PORT" "$MEMORYARENA_PYTHON" scripts/serve_memory.py \
+# LLM_USAGE_TAG stamps every usage record this server writes, so cost can be
+# attributed per config rather than pooled into one undifferentiated blob.
+# The memory-side LLM calls (write strategies, hybrid rerank) happen in THIS
+# server process, not in the run_grid_config subprocess below, so the tag has
+# to be set here. With one config per lane it is an exact per-config tag;
+# with several configs per lane it identifies the lane, and the `ts` field on
+# each record separates the configs by time.
+MEMORYARENA_MEMORY_PORT="$MEMORY_PORT" \
+LLM_USAGE_TAG="lane${MEMORY_PORT}:$(echo "$LANE_SYSTEMS" | tr ' ' ',')" \
+  "$MEMORYARENA_PYTHON" scripts/serve_memory.py \
   > "/tmp/lane_${MEMORY_PORT}_memory_server.log" 2>&1 &
 MEMORY_PID=$!
 MEMORYARENA_ENV_PORT="$ENV_PORT" "$MEMORYARENA_PYTHON" scripts/serve_env.py \
