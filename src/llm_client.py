@@ -262,16 +262,22 @@ def get_embedding(
     text: str,
     model: str = DEFAULT_EMBEDDING_MODEL,
     verbose: bool = False,
-    max_retries: int = 5,
+    max_retries: int = 8,
 ) -> List[float]:
     """Get embedding for a single text string.
 
     `max_retries` mirrors `llm_call`'s transient-failure retry (exponential
-    backoff, same default of 5) -- previously this call had NONE, so a
-    single transient Azure error (observed: a spurious `400 unknown_model`
-    that succeeded moments later on other lanes) killed the whole memory
-    server and, with it, the entire lane, unlike `llm_call` which survives
-    the same class of blip."""
+    backoff) -- previously this call had NONE, so a single transient Azure
+    error (observed: a spurious `400 unknown_model` that succeeded moments
+    later on other lanes) killed the whole memory server and, with it, the
+    entire lane, unlike `llm_call` which survives the same class of blip.
+
+    8 rather than llm_call's 5: live evidence (2026-07-25 grid run) showed
+    the first fix's 5 retries (1+2+4+8+16=31s total backoff) still wasn't
+    enough -- a lane died with retries exhausted while the same blip cleared
+    on sibling lanes within about a minute. 8 gives up to 127s of cumulative
+    backoff (1+2+4+8+16+32+64), better matched to how long this specific
+    Azure blip has actually been observed to last."""
     text = text.replace("\n", " ").strip()
     if not text:
         return [0.0] * 1536
@@ -301,7 +307,7 @@ def get_embedding(
 def get_embeddings_batch(
     texts: List[str],
     model: str = DEFAULT_EMBEDDING_MODEL,
-    max_retries: int = 5,
+    max_retries: int = 8,
 ) -> List[List[float]]:
     """Get embeddings for a batch of texts. See `get_embedding`'s docstring
     for why this retries transient failures instead of propagating them."""

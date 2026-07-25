@@ -380,13 +380,13 @@ def test_get_embedding_retries_transient_error_with_backoff(monkeypatch):
 
 
 def test_get_embedding_eventually_raises(monkeypatch):
-    client = _SequencedEmbeddingsClient([_Transient("persistent 400")] * 5)
+    client = _SequencedEmbeddingsClient([_Transient("persistent 400")] * 8)
     monkeypatch.setattr(llm_client, "_get_client", lambda: client)
     monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
 
     with pytest.raises(_Transient):
         llm_client.get_embedding("some text")
-    assert len(client.embeddings.calls) == 5
+    assert len(client.embeddings.calls) == 8
 
 
 def test_get_embeddings_batch_retries_transient_error_with_backoff(monkeypatch):
