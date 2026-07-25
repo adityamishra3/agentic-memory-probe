@@ -417,3 +417,83 @@ makes it credible.
 - **The >2048-token entry rate is unmeasured** -- only `raw` stores
   uncompressed observations, so it alone is exposed to very long entries.
   Needs `--save-trajectories`.
+
+## 9. `extracted_hybrid` data-integrity bug (2026-07-25) -- delete and re-run
+
+Discovered during a post-crash forensic audit (grid stopped when Azure
+OpenAI credits ran out mid-run, `401 PermissionDenied`). Confirmed via two
+independent passes -- an initial spot-check, then an exhaustive per-config,
+per-category audit across all 15 configs x 5 categories.
+
+**Finding:** of `extracted_hybrid`'s 150 nominally "completed" task result
+files, only **7 are real** (`baking` items 0-6). The other **143** --
+`baking` items 7-29 plus all of `electronics`/`grocery`/`beauty`/`home` --
+are fake stubs: `interaction_history` shows exactly one turn (the priming
+exchange, assistant replies `"Ok."`), then `score`/`success`/matched-steps
+all read 0.0 with no real search/click action ever attempted. The stub
+block for `baking` items 7-29 was written at a suspiciously uniform ~31s
+interval (15:37:54-15:49:28), consistent with the harness marking tasks
+"done" while the agent loop was actually dying at the API boundary rather
+than genuinely failing the task.
+
+**Root cause (probable, not fully confirmed):** an artifact of one of the
+overnight crash-restart cycles (torch import bug / missing Python packages
+/ RAM-driven lane kills / Azure credit exhaustion) -- the harness continued
+writing step_results after the underlying agent call started failing,
+rather than treating an API-boundary failure as a crash and leaving the
+task unrecorded.
+
+**Verified NOT present in any other config.** All other 14 configs x
+sampled categories show real multi-turn interactions (minimum 9 turns
+across every sampled file) and plausible step-match rates (20-47%), with
+no ambiguous middle ground -- the fake/real separation is total, not a
+matter of degree. A superficially plausible test ("zero `run_*.log` files
+in a category = contaminated") is a FALSE signal and must not be used: run
+logs are only ever written under a config's `baking/` subdirectory by
+design, regardless of which category is actually running, so e.g.
+`raw_bm25/electronics` has zero run logs and is nonetheless fully real
+(verified directly via turn counts and step-match rate). The reliable test
+is interaction_history turn count + step-match rate, not log-file presence.
+
+**Action:** delete `results/shopping/extracted_hybrid/` entirely (all 5
+categories, including a bogus `summary_all.json` that currently reports
+`num_task_done: 150` against the real 7) and re-run all 150 tasks from
+scratch once compute resumes. Not worth attempting to salvage the 7 real
+`baking` tasks given the resume-state risk.
+
+**Secondary integrity findings from the same audit (benign, noted for
+completeness):**
+- No duplicate `step_results` files anywhere across all 15 configs -- the
+  aggregator's per-`(config, task_id)` uniqueness holds.
+- 9 categories have one extra in-flight `interaction_history` record beyond
+  their last `step_results` item (the task that was mid-flight when a lane
+  got killed). No matching result file exists, so the aggregator (which
+  keys off `step_results`) is unaffected.
+- A few duplicate `item_0` `interaction_history` files exist in
+  `extracted_cosine/baking`, `raw_bm25/baking`, `raw_hybrid/baking` --
+  resume-restart artifacts. Only one `step_results` file survives per item
+  so reported results are unaffected, but if `interaction_history` is ever
+  parsed directly for token/cost accounting, dedupe by latest timestamp or
+  risk double-counting.
+
+## 10. Grid coverage as of the 2026-07-25 credit-exhaustion crash
+
+Excluding the contaminated `extracted_hybrid` above, **1,242 real completed
+tasks out of 2,250 planned (55%)**, very unevenly distributed:
+
+| Coverage | Configs |
+|---|---|
+| 150/150 (fully complete) | `raw_cosine`, `raw_bm25`, `raw_hybrid` |
+| 3 of 5 categories (~82-98/150) | `summarized_*` (all 3), `structured_*` (all 3) |
+| baking-only (7-19/150) | `extracted_cosine` (10), `extracted_bm25` (7), `hierarchical_*` (all 3, 17-19) |
+| contaminated, needs full re-run | `extracted_hybrid` |
+
+`grocery` and `home` are the least-covered categories overall. **The full
+5x3 factorial is not currently estimable from this data** -- if a paper
+deadline forced an interim analysis, the largest balanced design the
+surviving data would support is a reduced 4-write-strategy (raw,
+summarized, structured, plus whichever of extracted/hierarchical catches
+up) x 3-retrieval-method design restricted to the 3 categories all of them
+share (baking, electronics, beauty), NOT the full 5x3 grid. This is a
+coverage/completeness caveat, not a statistical one -- it stands regardless
+of which contrasts get tested once the grid actually finishes.
