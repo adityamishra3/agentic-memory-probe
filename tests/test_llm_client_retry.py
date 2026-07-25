@@ -328,3 +328,79 @@ def test_usage_record_omits_tag_when_unset(monkeypatch, tmp_path):
     record = json.loads(log_path.read_text().strip().splitlines()[0])
     assert "tag" not in record
     assert "ts" in record
+
+
+def _embedding_response(vector=None, prompt_tokens=3):
+    vector = vector or [0.1, 0.2, 0.3]
+    return SimpleNamespace(
+        data=[SimpleNamespace(embedding=vector)],
+        usage=SimpleNamespace(prompt_tokens=prompt_tokens, completion_tokens=0),
+    )
+
+
+class _SequencedEmbeddings:
+    """Same script-of-exceptions-then-response shape as
+    _SequencedCompletions, but for the embeddings endpoint."""
+
+    def __init__(self, script):
+        self._script = list(script)
+        self.calls = []
+
+    def create(self, **kwargs):
+        self.calls.append(kwargs)
+        item = self._script.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+class _SequencedEmbeddingsClient:
+    def __init__(self, script):
+        self.embeddings = _SequencedEmbeddings(script)
+
+
+def test_get_embedding_retries_transient_error_with_backoff(monkeypatch):
+    """Regression test: get_embedding previously had NO retry at all -- a
+    single transient error (observed live: a spurious Azure `400
+    unknown_model` that succeeded moments later on other lanes) propagated
+    straight out of memory.add and killed the whole lane, unlike llm_call
+    which already survives the same class of blip."""
+    client = _SequencedEmbeddingsClient([
+        _Transient("simulated 400 unknown_model"),
+        _Transient("simulated 500"),
+        _embedding_response([0.5, 0.5]),
+    ])
+    sleeps = []
+    monkeypatch.setattr(llm_client, "_get_client", lambda: client)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: sleeps.append(s))
+
+    assert llm_client.get_embedding("some text") == [0.5, 0.5]
+    assert len(client.embeddings.calls) == 3
+    assert sleeps == [1, 2], f"expected exponential backoff, got {sleeps}"
+
+
+def test_get_embedding_eventually_raises(monkeypatch):
+    client = _SequencedEmbeddingsClient([_Transient("persistent 400")] * 5)
+    monkeypatch.setattr(llm_client, "_get_client", lambda: client)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
+
+    with pytest.raises(_Transient):
+        llm_client.get_embedding("some text")
+    assert len(client.embeddings.calls) == 5
+
+
+def test_get_embeddings_batch_retries_transient_error_with_backoff(monkeypatch):
+    client = _SequencedEmbeddingsClient([
+        _Transient("simulated 400 unknown_model"),
+        _embedding_response([0.1, 0.2]),
+    ])
+    client.embeddings._script[-1] = SimpleNamespace(
+        data=[SimpleNamespace(embedding=[0.1, 0.2]), SimpleNamespace(embedding=[0.3, 0.4])],
+        usage=SimpleNamespace(prompt_tokens=6, completion_tokens=0),
+    )
+    monkeypatch.setattr(llm_client, "_get_client", lambda: client)
+    monkeypatch.setattr(llm_client.time, "sleep", lambda s: None)
+
+    result = llm_client.get_embeddings_batch(["a", "b"])
+    assert result == [[0.1, 0.2], [0.3, 0.4]]
+    assert len(client.embeddings.calls) == 2

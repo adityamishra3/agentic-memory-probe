@@ -258,28 +258,73 @@ def _log_usage(kind: str, model: str, prompt_tokens: int = 0, completion_tokens:
         print(f"[llm_client: usage logging failed (non-fatal): {e}]", flush=True)
 
 
-def get_embedding(text: str, model: str = DEFAULT_EMBEDDING_MODEL, verbose: bool = False) -> List[float]:
-    """Get embedding for a single text string."""
+def get_embedding(
+    text: str,
+    model: str = DEFAULT_EMBEDDING_MODEL,
+    verbose: bool = False,
+    max_retries: int = 5,
+) -> List[float]:
+    """Get embedding for a single text string.
+
+    `max_retries` mirrors `llm_call`'s transient-failure retry (exponential
+    backoff, same default of 5) -- previously this call had NONE, so a
+    single transient Azure error (observed: a spurious `400 unknown_model`
+    that succeeded moments later on other lanes) killed the whole memory
+    server and, with it, the entire lane, unlike `llm_call` which survives
+    the same class of blip."""
     text = text.replace("\n", " ").strip()
     if not text:
         return [0.0] * 1536
     if verbose:
         print(f"[Embedding API call: {len(text)} chars]", end=" ", flush=True)
     resolved_model = _resolve_embedding_model(model)
-    response = _get_client().embeddings.create(input=[text], model=resolved_model)
-    if response.usage:
-        _log_usage("embedding", model, prompt_tokens=response.usage.prompt_tokens)
-    return response.data[0].embedding
+    for attempt in range(max_retries):
+        try:
+            response = _get_client().embeddings.create(input=[text], model=resolved_model)
+            if response.usage:
+                _log_usage("embedding", model, prompt_tokens=response.usage.prompt_tokens)
+            return response.data[0].embedding
+        except Exception as e:
+            if attempt < max_retries - 1:
+                delay = 2 ** attempt
+                print(
+                    f"[get_embedding: {type(e).__name__} on attempt {attempt + 1}/"
+                    f"{max_retries}, retrying in {delay}s]",
+                    end=" ",
+                    flush=True,
+                )
+                time.sleep(delay)
+            else:
+                raise
 
 
-def get_embeddings_batch(texts: List[str], model: str = DEFAULT_EMBEDDING_MODEL) -> List[List[float]]:
-    """Get embeddings for a batch of texts."""
+def get_embeddings_batch(
+    texts: List[str],
+    model: str = DEFAULT_EMBEDDING_MODEL,
+    max_retries: int = 5,
+) -> List[List[float]]:
+    """Get embeddings for a batch of texts. See `get_embedding`'s docstring
+    for why this retries transient failures instead of propagating them."""
     cleaned = [t.replace("\n", " ").strip() or "empty" for t in texts]
     resolved_model = _resolve_embedding_model(model)
-    response = _get_client().embeddings.create(input=cleaned, model=resolved_model)
-    if response.usage:
-        _log_usage("embedding", model, prompt_tokens=response.usage.prompt_tokens)
-    return [d.embedding for d in response.data]
+    for attempt in range(max_retries):
+        try:
+            response = _get_client().embeddings.create(input=cleaned, model=resolved_model)
+            if response.usage:
+                _log_usage("embedding", model, prompt_tokens=response.usage.prompt_tokens)
+            return [d.embedding for d in response.data]
+        except Exception as e:
+            if attempt < max_retries - 1:
+                delay = 2 ** attempt
+                print(
+                    f"[get_embeddings_batch: {type(e).__name__} on attempt {attempt + 1}/"
+                    f"{max_retries}, retrying in {delay}s]",
+                    end=" ",
+                    flush=True,
+                )
+                time.sleep(delay)
+            else:
+                raise
 
 
 EMPTY_COMPLETION_RETRIES = 2
