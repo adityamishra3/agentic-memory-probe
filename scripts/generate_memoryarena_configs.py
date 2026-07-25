@@ -18,6 +18,7 @@ actually be executed by run_search.py.
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import yaml
@@ -96,7 +97,7 @@ def render_shopping_config(
             # real completions while cutting cost/time on the long tail.
             "max_steps": 12,
             "split_steps": True,
-            # MUST stay False. With resume=True, run_shopping.py returns
+            # Defaults to False. With resume=True, run_shopping.py returns
             # previously-computed per-task results unchanged, so any task
             # already present under third_party/MemoryArena/results/shopping/
             # is silently reused -- including tasks computed under a DIFFERENT
@@ -104,7 +105,15 @@ def render_shopping_config(
             # makes each grid cell an undetectable mixture of experimental
             # conditions. Archive that directory for a clean run instead; see
             # docs/011-vm-fresh-start-run-instructions.md.
-            "resume": False,
+            #
+            # MEMORYARENA_RESUME_OVERRIDE=true is an explicit, opt-in escape
+            # hatch for continuing an interrupted run under the SAME code (no
+            # prompt-envelope change since the results being resumed were
+            # written) -- e.g. resuming after an infra crash (API credit
+            # exhaustion, VM restart) rather than after a code fix. Unset (the
+            # default everywhere else, including future fresh starts) leaves
+            # this at False.
+            "resume": os.environ.get("MEMORYARENA_RESUME_OVERRIDE", "").lower() == "true",
             "include_history": False,
         },
         "output": {
