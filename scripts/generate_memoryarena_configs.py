@@ -58,7 +58,17 @@ def render_shopping_config(
             "use_step_memory": False,
             "memory_system_name": grid["memory_system_name"],
             "server_url": f"http://127.0.0.1:{memory_port}",
-            "timeout": 300,
+            # 300s was observed live (2026-07-25 grid run) to be too tight
+            # for the expensive write strategies: hierarchical's /memory/add
+            # latency grows with store size (extracted_facts LLM-compares
+            # against existing facts before each write) and already hit 380s
+            # once, triggering a ReadTimeout retry. A timed-out add raises
+            # uncaught out of run_shopping.py, which kills the whole lane via
+            # run_lane.sh's `set -euo pipefail` + EXIT trap -- so this single
+            # number was silently responsible for several lane deaths tonight
+            # that looked like unrelated crashes. 900s gives real headroom
+            # above the observed max without masking a truly hung call.
+            "timeout": 900,
         },
         "env": {
             "env_name": task["env_name"],
