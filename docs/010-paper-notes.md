@@ -877,3 +877,68 @@ wherever contrast 1 or 2 is reported.**
 - On-disk generated configs are stale (`timeout: 300`) for 14 of 15 cells; only
   a `run_lane.sh` launch regenerates them to 900. Any manual `run_grid_config`
   path silently reverts to the timeout that commit `4fb245a` fixed.
+
+## 14. API-outage fabricated results -- a REPRODUCIBLE harness behaviour (2026-07-26)
+
+**Second occurrence of the same mechanism, which upgrades it from a one-off
+accident to a property of the harness that must be disclosed.**
+
+### What happened
+Azure credit was exhausted at ~20:05 UTC mid-run. Three lanes logged 3,800-4,200
+auth failures each. Rather than aborting, `run_shopping.py` kept marking tasks
+`done` and writing `step_results` containing no real work, at ~one per 30s.
+`watchdog2` then relaunched the dead lanes, producing more. Caught ~30 min
+later; all lanes stopped and **129 fabricated tasks (898 files) quarantined**
+to `archive/fake_stubs_credit_outage_20260726/`.
+
+### Signature (identical to the earlier `extracted_hybrid` incident)
+`interaction_history/eval_item_N_step_1_*.json` holds exactly one turn -- the
+priming exchange, assistant replies `"Ok."` -- with score/success/matched steps
+all 0 and no search or click ever attempted. A result file is written anyway,
+at a near-uniform ~30s cadence against 30-70 min for genuine tasks.
+
+### Why it is reproducible rather than bad luck
+Occurrence 1 (`extracted_hybrid`, 143 tasks) followed a crash; occurrence 2
+(129 tasks) followed credit exhaustion. Different triggers, identical outcome:
+**whenever the agent's LLM calls fail wholesale, the harness records completed
+tasks instead of failing.** Two independent causes yielding the same artefact
+means any future infra failure will silently fabricate data again.
+
+Contributing detail: the agent's own inference does not pass through
+`src/llm_client.py` (it uses MemoryArena's vendored client via
+`OPENAI_BASE_URL`, see A1.4), so our retry and error handling cannot see or
+stop these failures. Only orchestration-level detection can.
+
+### Distribution of the 129 (contiguous tails -- how it was verified)
+| config | category | fabricated items |
+|---|---|---|
+| hierarchical_cosine | electronics | 15-29 |
+| hierarchical_cosine | grocery | 0-25 |
+| hierarchical_hybrid | electronics | 16-29 |
+| hierarchical_hybrid | beauty | 16-29 |
+| hierarchical_hybrid | grocery | 0-29 |
+| hierarchical_hybrid | home | 0-29 |
+
+`hierarchical_bm25` and all three `extracted_*` were unaffected. The strict
+contiguity -- real work up to the outage, stubs to the end of each category --
+corroborates the detection rather than relying on the turn-count heuristic
+alone.
+
+### Implication for the paper
+Per-cell `n` must be reported as the **post-quarantine** count. A raw file
+count is not a task count; an integrity pass (turn count plus timestamp
+cadence) is mandatory before analysis and should be stated as part of the
+method. Worth its own sentence in Limitations: **a naive run of this harness
+through an API outage silently produces plausible-looking null results.**
+
+### Detection tooling
+`~/quarantine.py` on the VM (dry-run by default, `--execute` to move files).
+It moves BOTH `step_results` and `interaction_history` per affected task --
+moving only one leaves `build_resume_state` treating the task as partially
+complete, so it would never be re-run.
+
+### State after quarantine
+1,725 / 2,250 valid tasks. 9 cells complete at n=150 (`raw`x3, `summarized`x3,
+`structured`x3). 6 partial: `extracted_bm25` 66, `extracted_cosine` 66,
+`extracted_hybrid` 53, `hierarchical_bm25` 67, `hierarchical_cosine` 61,
+`hierarchical_hybrid` 62. Re-scan confirms zero remaining stubs.
