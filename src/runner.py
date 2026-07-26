@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import Optional
 
 from dotenv import load_dotenv
 
@@ -110,7 +111,12 @@ def find_latest_shopping_summary(shopping_output_root: Path) -> Path:
     return max(per_category_summaries, key=lambda p: p.stat().st_mtime)
 
 
-def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
+def run_grid_config(
+    task: str,
+    memory_system_name: str,
+    seed: int,
+    config_name: Optional[str] = None,
+) -> Path:
     """Run one grid cell (task x memory_system) end-to-end via MemoryArena.
 
     ``task`` is one of "shopping" / "search". ``memory_system_name`` matches
@@ -118,7 +124,19 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
     inputs) and the generated MemoryArena JSON config filename
     third_party/MemoryArena/configs/web_{shopping,search}_configs/<memory_system_name>.json
     produced by scripts/generate_memoryarena_configs.py (Task 9).
+
+    ``config_name`` overrides ONLY which generated JSON config file is read;
+    ``memory_system_name`` still drives the grid-cell yaml, the run dir, and
+    the results/shopping/<memory_system_name> output root. This exists to run
+    one grid cell as several concurrent category-scoped lanes: each lane needs
+    its own config file (distinct ports + task_category), but they must all
+    still write into the same per-config results tree and be recognised as
+    the same grid cell. Without it, two lanes for one cell would share a
+    single JSON path and clobber each other's ports mid-run -- silently
+    pointing a lane at another lane's memory server. Defaults to
+    ``memory_system_name`` (the ordinary one-lane-per-cell case).
     """
+    config_stem = config_name or memory_system_name
     run_id = f"{memory_system_name}_{task}"
     run_dir = make_run_dir(run_id)
     grid_config_path = f"configs/grid/{memory_system_name}.yaml"
@@ -152,7 +170,7 @@ def run_grid_config(task: str, memory_system_name: str, seed: int) -> Path:
             MEMORYARENA_PYTHON,
             entrypoint,
             "--config",
-            f"configs/{config_dir}/{memory_system_name}.json",
+            f"configs/{config_dir}/{config_stem}.json",
         ],
         cwd=str(MEMORYARENA_ROOT),
         check=True,

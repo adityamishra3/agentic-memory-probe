@@ -31,7 +31,12 @@ SEARCH_OUT_DIR = REPO_ROOT / "third_party" / "MemoryArena" / "configs" / "web_se
 
 
 def render_shopping_config(
-    base: dict, grid: dict, memory_port: int = 8000, env_port: int = 8001, upstream_port: int = 36004
+    base: dict,
+    grid: dict,
+    memory_port: int = 8000,
+    env_port: int = 8001,
+    upstream_port: int = 36004,
+    task_category=None,
 ) -> dict:
     """Render a run_shopping.py-compatible config for one grid cell.
 
@@ -42,6 +47,15 @@ def render_shopping_config(
     passes distinct ports per parallel lane so multiple lanes' memory
     server, env server, and bootstrapped upstream WebShop instance don't
     collide -- see scripts/run_all_parallel.sh.
+
+    task_category overrides configs/base.yaml's value (normally "all", i.e.
+    one process walks every category in sequence). run_shopping.py accepts a
+    str or a list here (see its load_config, "task_category: str | list[str]
+    | 'all'"), so passing a list lets one grid cell be split across several
+    concurrent lanes that each own a disjoint subset of categories -- the
+    only way to parallelise within a single cell, since a cell's 150 tasks
+    are otherwise strictly sequential in one process. Defaults to None
+    (use base.yaml's value unchanged).
     """
     task = base["tasks"][0]
     return {
@@ -99,7 +113,7 @@ def render_shopping_config(
             },
         },
         "task_specific": {
-            "task_category": task["task_category"],
+            "task_category": task["task_category"] if task_category is None else task_category,
             "task_file_limit": task["task_file_limit"],
             # Cut from 20: across the 178 completed step-episodes so far,
             # median turns=4, mean=6.1, 92% converged at or under 12, only
@@ -195,6 +209,22 @@ def main(argv: list = None) -> None:
     parser.add_argument("--memory-port", type=int, default=8000)
     parser.add_argument("--env-port", type=int, default=8001)
     parser.add_argument("--upstream-port", type=int, default=36004)
+    parser.add_argument(
+        "--task-category",
+        default=None,
+        help="Comma-separated category subset for this lane (e.g. 'electronics,grocery'). "
+        "Default: whatever configs/base.yaml says (normally 'all'). Only meaningful "
+        "together with --split-suffix, when splitting one grid cell across lanes.",
+    )
+    parser.add_argument(
+        "--split-suffix",
+        default=None,
+        help="Write the shopping config to <system>__<suffix>.json instead of "
+        "<system>.json, and skip the search config. Required when two lanes run the "
+        "SAME grid cell: they must not share one JSON path, or whichever regenerates "
+        "second silently rewrites the other's ports mid-run and points it at the "
+        "wrong memory server.",
+    )
     args = parser.parse_args(argv if argv is not None else [])
 
     base = yaml.safe_load(BASE_CONFIG_PATH.read_text())
@@ -202,6 +232,7 @@ def main(argv: list = None) -> None:
     SEARCH_OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     wanted = set(args.systems.split(",")) if args.systems else None
+    categories = args.task_category.split(",") if args.task_category else None
 
     for grid_file in sorted(GRID_DIR.glob("*.yaml")):
         grid = yaml.safe_load(grid_file.read_text())
@@ -209,11 +240,20 @@ def main(argv: list = None) -> None:
         if wanted is not None and name not in wanted:
             continue
 
-        shopping_path = SHOPPING_OUT_DIR / f"{name}.json"
+        stem = f"{name}__{args.split_suffix}" if args.split_suffix else name
+        shopping_path = SHOPPING_OUT_DIR / f"{stem}.json"
         shopping_path.write_text(json.dumps(
-            render_shopping_config(base, grid, args.memory_port, args.env_port, args.upstream_port),
+            render_shopping_config(
+                base, grid, args.memory_port, args.env_port, args.upstream_port,
+                task_category=categories,
+            ),
             indent=2,
         ))
+
+        # Split lanes are a shopping-only concern; regenerating the search
+        # config under a suffixed name would just litter unused files.
+        if args.split_suffix:
+            continue
 
         search_path = SEARCH_OUT_DIR / f"{name}.json"
         search_path.write_text(json.dumps(render_search_config(base, grid), indent=2))
