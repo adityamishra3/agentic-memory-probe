@@ -497,3 +497,383 @@ up) x 3-retrieval-method design restricted to the 3 categories all of them
 share (baking, electronics, beauty), NOT the full 5x3 grid. This is a
 coverage/completeness caveat, not a statistical one -- it stands regardless
 of which contrasts get tested once the grid actually finishes.
+
+## Independent audit, 2026-07-25 ~18:40 UTC (live grid, 11 non-`extracted_hybrid` configs)
+
+Read-only forensic audit of the running grid. Findings below are new (not
+the two already-known bugs: `extracted_hybrid` stubs, resume-skip).
+
+### A single transient `/memory/add` 500 kills a whole lane, silently
+
+Confirmed root cause of `summarized_cosine` dying at 18:33 UTC mid-run
+(stopped at grocery 11/30, home 0/30 -- 49 tasks short):
+
+- `src/llm_client.py::get_embedding` exhausted its 5 retries against a
+  spurious Azure `400 unknown_model: text-embedding-3-small`.
+- -> `/memory/add` returned 500.
+- -> `third_party/MemoryArena/run_shopping.py:1015` `memory.add(entry)`
+  raises `requests.exceptions.HTTPError`, **uncaught**.
+- -> `src/runner.py:150` `subprocess.run(..., check=True)` raises
+  `CalledProcessError`.
+- -> `scripts/run_lane.sh` (`set -euo pipefail`) exits, its `trap cleanup
+  EXIT` kills that lane's memory + env servers.
+
+The lane then just is not there any more. Nothing alerts. The ~150-170 min
+gaps visible in every config's inter-task timing history are the signature
+of this having already happened repeatedly tonight across essentially all
+lanes, each time requiring a manual relaunch. **Methodological caveat:**
+"time to complete a config" is therefore not a clean latency measurement --
+it includes unattended dead time.
+
+The `get_embedding` retry loop was added precisely to survive this class of
+blip (see its docstring), but 5 retries with exponential backoff was not
+enough. The retry helps; it does not close the hole. The hole is that a
+memory-write failure is fatal to the run rather than degrading it.
+
+### Write-strategy cost/latency scales with store size (headline cost finding)
+
+Mean `/memory/add` wall-clock latency, measured from lane run logs, first
+10 vs last 10 calls of the current run:
+
+| Strategy | first-10 avg | last-10 avg | max observed |
+|---|---|---|---|
+| `summarized_*` | ~7 s | ~7-10 s | 166 s |
+| `structured_*` | 13-20 s | 18-26 s | 127 s |
+| `extracted_*` | 53-72 s | 60-83 s | 248 s |
+| `hierarchical_*` | 56-82 s | 90-102 s | **380 s** |
+
+`extracted_facts` does conflict resolution (retrieve similar existing facts,
+LLM-compare) before each add, so per-add cost grows with the store.
+`hierarchical` composes `ExtractedFactsStrategy` + `SummarizedEpisodesStrategy`
+(`src/write_strategies/hierarchical.py`), so it pays that cost plus a
+summarization call -- it is the worst case, and it is *still growing*.
+
+This is a real cost-benefit result for the paper, not just an ops problem:
+the expensive write strategies cost ~10x the cheap ones per memory write and
+the gap widens as memory fills. Per-task wall clock: `summarized_*` /
+`structured_*` ~7-15 min, `extracted_*` / `hierarchical_*` ~38-70 min.
+
+**This interacts fatally with the previous finding.** MemoryArena's
+`MemoryClient` read timeout is 300 s. `hierarchical_cosine` has already
+produced a 380 s add (one `ReadTimeoutError` retry at 18:17 UTC). As stores
+grow, adds will cross 300 s routinely, exhaust the client's retries, and
+kill lanes via the exact path above. The expensive-strategy lanes are on a
+trajectory where they cannot finish.
+
+### Azure content filter silently disables conflict resolution
+
+6,820 occurrences across lane memory-server logs of Azure returning
+`400 content_filter` with `innererror.content_filter_result.jailbreak =
+{detected: true, filtered: true}` on the **conflict-resolution** prompt.
+Handled, not crashing -- `src/write_strategies/extracted_facts.py:173`
+prints `[extracted_facts: conflict resolution content-filtered, defaulting
+to ADD]` and falls through to a plain ADD.
+
+**This is a confound that must be disclosed.** For a large fraction of
+writes, `extracted_facts` (and therefore `hierarchical`) is not doing the
+conflict resolution that defines it -- it degrades to append-only. Azure's
+jailbreak classifier is firing on a benign "do these two facts conflict?"
+prompt over shopping data. The affected-write fraction should be reported.
+Sibling fallbacks exist at `structured.py:77`, `summarized_episodes.py:63`,
+and `retrieval/hybrid_reranker.py:100` (hybrid rerank falling back to pool
+order) -- the hybrid one matters for the same reason and should be counted
+too, since "does hybrid's extra LLM call pay for itself" is a central
+question and hybrid silently is not always making that call.
+
+### `overall_success` is the wrong metric to report
+
+`overall_success` requires all 6 steps of a task to match ground truth. It
+is 0 for every config/category except `raw_bm25`/beauty (2) and
+`raw_hybrid`/beauty (1) -- **3 successes in ~1,400 completed tasks**. This
+is expected, not broken: at a ~28% per-step match rate, 0.28^6 ~ 0.05%. The
+metric with signal is the step-level match rate (`matched_steps` summed over
+`total_steps`). Also note `reward` is `None` in **every** step of every
+result file across all 15 configs -- structurally unpopulated by this
+WebshopPlus variant, not corruption, but unusable as a metric.
+
+### Interim step-level match rates (NOT final -- unequal n, unequal categories)
+
+| Config | tasks | step match % |
+|---|---|---|
+| `raw_cosine` | 150 | 31.0 |
+| `raw_bm25` | 150 | 31.4 |
+| `raw_hybrid` | 150 | 28.9 |
+| `summarized_cosine` | 101 | 27.6 |
+| `summarized_bm25` | 100 | 28.0 |
+| `summarized_hybrid` | 96 | 24.1 |
+| `structured_cosine` | 88 | 27.5 |
+| `structured_bm25` | 88 | 26.5 |
+| `structured_hybrid` | 84 | 29.0 |
+| `extracted_cosine` | 10 | 23.3 |
+| `extracted_bm25` | 8 | 22.9 |
+| `hierarchical_cosine` | 17 | 21.6 |
+| `hierarchical_bm25` | 20 | 24.2 |
+| `hierarchical_hybrid` | 17 | 17.6 |
+
+**`raw` -- the do-nothing baseline -- is currently the best write strategy
+on all three retrieval methods.** Every "smarter" strategy is at or below
+it. Heavy caveats: `raw` is the only one with all 5 categories (the
+categories are not equally hard, so this is confounded with category mix),
+and the low-n configs are unstable. But the direction is consistent enough
+to flag now, and it is the single most important thing to confirm or refute
+once coverage is balanced -- combined with the cost finding above, the
+current data says the expensive strategies cost ~10x more per write and buy
+nothing.
+
+### Cost to date
+
+`results/usage_log.jsonl`: 317,798 records, **$35.81 estimated total**.
+Per-lane tags confirm attribution is working. The tags also show
+`extracted_*`'s first (largely discarded) run burned ~$3.01 for 19 completed
+tasks, vs ~$3.30 for ~100 tasks on `summarized_*` -- roughly 17x the cost
+per completed task.
+
+### Verified clean (no issue found)
+
+- All 15 config JSONs: `memory_system_name` matches filename, no duplicate
+  memory/env/upstream port assignments, `task_file_limit` / `max_steps` /
+  `task_category` uniform. Live `ss -ltnp` bindings and every server
+  process's `/proc/<pid>/environ` match the config files exactly -- no
+  cross-wiring despite tonight's port recycling.
+- No cross-contamination between write strategies. Each lane's
+  content-filter fallback fingerprint matches its declared strategy.
+  (`[extracted_facts: ...]` appearing in `hierarchical_*` lanes is correct
+  -- `hierarchical` composes `ExtractedFactsStrategy`.)
+- Data integrity across all 14 configs with data: zero duplicate/conflicting
+  result files for any task_id, zero timestamp inversions, zero
+  `matched_steps > total_steps`, zero `success=true` with 0 matches, zero
+  NaN, all `task_id` / `source_file` / `timestamp` fields internally
+  consistent, `total_steps == 6` uniformly (no 1-turn stubs).
+- `raw_*` results untouched since completion (09:05-10:49 UTC).
+
+**Evidence-preservation caveat:** `/tmp/lane_<port>_memory_server.log` is
+truncated (`>`) on every lane relaunch, and ports are recycled across
+configs. The `raw_*` runs' memory-server logs no longer exist -- they were
+overwritten by `extracted_*` reusing ports 8000/8010/8020. Runtime error
+rates for the three completed `raw_*` baselines are therefore
+unrecoverable, which matters because those are the baselines everything
+else is compared against.
+
+## Health check, 2026-07-25 ~19:25 UTC (post-fix, 11 of 12 lanes live)
+
+### Resume re-ingests prior steps' memory through the write strategy again
+
+Newly traced, and it has a real methodological consequence, not just an ops
+cost. `third_party/MemoryArena/run_shopping.py:1093-1094` calls
+`backfill_memory_from_artifacts(memory, step_artifacts, start_step - 1)`
+whenever a *partially completed* task is resumed. That function
+(`run_shopping.py:823-856`) replays every prior step's per-turn entries
+through `memory.add()` into a fresh store, reconstructing them from the
+persisted `interaction_history` payload via
+`extract_internal_interaction_artifact` (`:545-563`).
+
+**Why this matters for the paper:** for `raw` the replay is deterministic
+(entries are stored verbatim). For `extracted` / `structured` /
+`summarized` / `hierarchical` it is NOT -- each replayed entry re-runs the
+strategy's LLM calls (fact extraction, conflict resolution, summarization),
+which are nondeterministic and, on Azure, subject to the content-filter
+fallback documented above. **A task that was resumed therefore has a memory
+store that is not the store the original partial run built.** Any task
+spanning a crash-restart is a mixture in the same sense the pre/post
+prompt-envelope fix tasks are. Given how many restarts happened tonight
+this is not a rare edge case, and the affected task count is recoverable
+(a task was resumed iff its `interaction_history` has step artifacts
+predating its `step_results` timestamp) -- worth counting and disclosing
+rather than assuming it is negligible.
+
+**Ops corollary (also a cost data point):** the replay is charged at the
+write strategy's full per-add price, and for `hierarchical` that price
+grows with store size. Measured live on `hierarchical_cosine`: resuming
+`baking/item_17` at step 5/6 required replaying 38 entries (steps 1-4, of
+9/6/10/13 turns), running at ~80 s/add and rising -- ~50 minutes of paid
+API calls purely to rebuild state before a single new step executed. The
+lane emits no `=== task=... step=N/6 ===` line during this window, so it
+is easily mistaken for a hang. Because each crash re-pays this, a lane
+that crashes often enough can spend most of its wall clock on replay.
+
+### No Azure throttling -- the expensive strategies are latency-bound, not rate-limited
+
+Checked across all 12 lanes' logs at 19:25 UTC: zero genuine HTTP 429s
+(apparent "429" grep hits are substring matches inside `content-length`
+values). Live response headers read
+`x-ratelimit-remaining-requests: 499/500` and
+`x-ratelimit-remaining-tokens: ~487k/500k` on every lane sampled. So the
+~10x per-write cost gap between cheap and expensive strategies reported
+above is intrinsic to the strategies (serial LLM calls per entry, growing
+conflict-resolution retrieval), **not** an artifact of provider rate
+limiting or of running 11 lanes concurrently. That strengthens the
+cost-benefit claim: it should replicate on an unthrottled single-lane run.
+
+The `get_embedding` retry added earlier is demonstrably working -- 4-20
+`retrying in Ns` events absorbed per lane with no lane death attributable
+to them. But its total backoff is only 1+2+4+8 = 15 s across 5 attempts,
+and `hierarchical_hybrid` still died at 19:10 UTC when a spurious Azure
+`400 unknown_model: text-embedding-3-small` outlasted that window
+(`/tmp/lane_8110_memory_server.log`), reproducing the exact fatal path
+described in the 18:40 audit. The 300s->900s memory-client timeout fix
+addresses a *different* failure mode and does not cover this one.
+
+### Cost to date
+
+`results/usage_log.jsonl`: 334,610 records, **$37.66 estimated** (up from
+$35.81 at 18:40). Zero malformed lines; all 12 lanes' per-config tags are
+present and being appended. Note the log carries two generations of tags
+for `extracted_*` and `raw_*` (ports 8000/8010/8020 from the earlier run,
+8030/8040/8050 now) -- summing by tag alone double-counts the discarded
+`extracted_*` first run, so cost-per-config must be computed by tag **and**
+`ts` window, which is exactly what the `ts` field was added for.
+
+### Data integrity: clean across all 12 live configs
+
+Re-verified independently at 19:20 UTC over every `step_results` file in
+all 12 running configs (658 files): zero `matched_steps > total_steps`,
+zero null/NaN, `total_steps == 6` universally, zero 1-turn interaction
+stubs (minimum 4 turns, median 4-7), and **zero within-category timestamp
+inversions**. A naive filename sort suggests 1-7 "inversions" per config;
+those are artifacts of lexical ordering (`item_10` before `item_2`) and of
+categories not running in alphabetical order, not corruption -- worth
+noting so a future audit does not re-raise it as a finding.
+
+## 13. Implementation-fidelity audit vs BOTH references (2026-07-26)
+
+Audit of `src/` against the two vendored references (`docs/memory-probe-main/`,
+`third_party/MemoryArena/`). Findings below were spot-verified by hand, not
+taken on the auditor's word. All four earlier parity fixes (`b6008ee`)
+confirmed still in place and faithful to Memory Probe.
+
+**Methodological note that must survive:** an earlier audit produced four
+FALSE positives (top_k=5, no cosine score cutoff, BM25 tokenization, chunk
+granularity) by diffing our code against
+`third_party/MemoryArena/memory/memory_systems/rag.py` -- one of MemoryArena's
+*competing baselines* -- as though it were the spec. Memory Probe governs the
+write-strategy taxonomy and retrieval mechanics; MemoryArena governs only the
+harness, environment and scoring. Those four remain correctly rejected. State
+which reference governs any parity claim.
+
+### 13.1 MEASURED: `extracted`'s conflict resolution is mostly not running
+
+Counted directly from `/tmp/lane_*_memory_server.log` on the VM: **28,829**
+`conflict resolution content-filtered` events, 1,400-2,200 in every lane.
+Azure's jailbreak classifier false-positives on the benign ADD/UPDATE/NOOP
+conflict prompt; the handler at `src/write_strategies/extracted_facts.py:173`
+then defaults to plain ADD.
+
+At roughly 19 events per completed task, `extracted` -- and `hierarchical`,
+which composes `ExtractedFactsStrategy` -- degrade toward "append every fact"
+rather than the designed dedupe/update behaviour. **This is the A1.5 item-2
+measurement the analysis plan requires before interpreting contrast 2
+(structured/hierarchical vs raw), and it biases that contrast.** The
+denominator (total conflict-resolution attempts) is NOT recoverable: only the
+filtered branch prints, and `_conflict_stats` dies with the memory-server
+process (13.5). Report the absolute count and per-task rate, and state it is a
+lower bound on degradation. `structured` extraction content-filter count is
+**0**; embedding-retry count is **0**.
+
+### 13.2 `structured` writes JSON; BM25 tokenises on `.split()` -- near-total term loss
+
+`StructuredSchemaStrategy._add_record` stores `json.dumps(record,
+sort_keys=True)` as entry content (`src/write_strategies/structured.py:83`),
+while `BM25Retriever` tokenises with `content.lower().split()`
+(`src/retrieval/bm25_retriever.py:18,34`).
+
+Verified by running the actual tokeniser on a realistic record/query pair:
+overlap is **zero tokens**, because every content word is glued to a quote,
+comma or brace. The same content as plain text overlaps on 3 tokens.
+
+Which reference governs: **neither**. The `.split()` tokeniser is a faithful
+port of Memory Probe (`docs/memory-probe-main/retrieval/bm25_retriever.py:18`)
+and is not the defect; Memory Probe never had a JSON-writing strategy, so this
+combination is our own design choice. (Distinct from the rejected earlier
+finding, which compared our tokeniser to `rag.py`.)
+
+Effect: severely depresses `structured_bm25`, and the BM25 arm of
+`structured_hybrid` (whose candidate pool degenerates to the cosine
+contribution). `structured_cosine` unaffected -- embeddings tolerate JSON.
+This undercuts the study's strongest novelty claim: one would conclude
+"task-aware structure doesn't help under keyword retrieval" when the cause is
+punctuation. If re-run: store a plain-text rendering as `content`, keeping
+parsed fields in `metadata` (which `structured.py:85` already does).
+Otherwise disclose, and consider reporting `structured` under cosine only.
+
+### 13.3 `hierarchical` destroys its own summary layer
+
+`HierarchicalStrategy.__init__` (`src/write_strategies/hierarchical.py:29-30`)
+passes **the same `MemoryStore`** to `ExtractedFactsStrategy` and
+`SummarizedEpisodesStrategy`. `_resolve_conflict` (`extracted_facts.py:137`)
+therefore retrieves *summary* entries as conflict candidates, and on `UPDATE`
+calls `store.update(target_id, new_fact, ...)` (`extracted_facts.py:183`),
+overwriting an entire summary's content with a single short fact and
+re-embedding it. `_tag_layer` then relabels it `layer="fact"`. Since
+`add_chunk` is called per turn, turn N's facts can destroy turn N-1's summary
+-- the layer that is the strategy's entire point. A `NOOP` against a summary
+silently drops the fact instead.
+
+Governed by neither reference (`hierarchical` is this project's own addition),
+but it violates its own docstring invariant. Not fixable mid-run. Post-hoc
+incidence check: count entries per `layer` per task against the expected one
+summary per turn.
+
+### 13.4 Query-time failure exposure is asymmetric across retrieval methods
+
+`cosine` and `hybrid` both call `store.retrieve` -> `get_embedding(query)`, a
+network call that raises after retries (`src/retrieval/store.py:116`;
+`hybrid_reranker.py:65` sits OUTSIDE its own try at `:89`). `bm25` makes
+**zero** query-time network calls. An exception propagates into `run_episode`'s
+handler (`run_shopping.py:920/986`), aborting the episode at turn 1 and
+recording an ordinary failure -- `build_global_summary`
+(`run_shopping.py:1241-1261`) never surfaces `error`, so it is
+indistinguishable from genuine agent failure.
+
+Infra blips can therefore subtract success from the 5 `*_cosine` and 5
+`*_hybrid` cells and **never** from the 5 `*_bm25` cells. Currently **latent**:
+measured embedding-retry count is 0 (13.1). Disclose as a structural
+asymmetry; in any re-run, degrade `_retrieve` to "None" instead of raising.
+
+### 13.5 Degradation counters exist but are never persisted
+
+`_conflict_stats` (`extracted_facts.py:73-85`) and
+`HybridReranker.rerank_calls/rerank_fallbacks` (`hybrid_reranker.py:57-58`)
+have no non-test consumer; they die with the memory-server process, and
+`run_grid_config` copies only MemoryArena's `summary.json`
+(`src/runner.py:196`). `StructuredSchemaStrategy` and
+`SummarizedEpisodesStrategy` have no counter at all. Only the `print()` lines
+in `/tmp/lane_*_memory_server.log` survive -- which is how 13.1 was recovered.
+**Harvest those logs before they rotate.**
+
+The fallbacks are also **not equally severe**: `summarized` stores a
+placeholder (one useless-but-present entry) whereas `extracted` and
+`structured` return `[]`, losing the step's memory entirely -- an asymmetry
+favouring `summarized` whenever the filter fires.
+
+### 13.6 Fair-but-disclose: the write unit is one TURN, not a session
+
+`build_memory_entries` (`run_shopping.py:806-820`) emits one string per turn
+and `run_shopping.py:1013-1015` calls `memory.add` per turn. So `summarized`
+compresses a single turn, not a multi-turn session as in Memory Probe
+(`strategies/summarized_episodes.py:41-53`); `extracted` runs extraction plus
+conflict resolution per turn (hence the store growth and latency in section 5);
+and `raw` stores a full WebShop observation page per entry, where Memory Probe
+chunked ~3 short conversational turns.
+
+With `top_k=5` fixed for all cells, `raw` injects ~5 full pages while
+`extracted`/`structured` inject ~5 one-line facts. The flat top-5 is inherited
+from Memory Probe and so is defensible, but the disparity is far larger here
+because the content unit is a web page rather than a chat utterance. **This is
+a plausible alternative explanation for any `raw` advantage and must be stated
+wherever contrast 1 or 2 is reported.**
+
+### 13.7 Minor / inherited
+
+- `MemoryStore.update` doesn't invalidate the BM25 index (rebuild triggers on
+  size change only, `bm25_retriever.py:29`), so BM25 scores stale text after an
+  UPDATE. Memory Probe has the identical bug -- inherited, not ours. Affects
+  only `extracted` and `hierarchical`, the strategies that call `update`.
+- Write-strategy calls actually run at **temperature 1**, not 0:
+  `_requires_default_temperature("gpt-5-mini")` is True
+  (`src/llm_client.py:122-125`) so the kwarg is omitted. Consistent with the
+  existing no-reproducibility caveat, but `llm_client.py`'s docstring claim
+  that temperature is "a real, loggable parameter" is misleading for the model
+  in use -- do not repeat it in the paper.
+- On-disk generated configs are stale (`timeout: 300`) for 14 of 15 cells; only
+  a `run_lane.sh` launch regenerates them to 900. Any manual `run_grid_config`
+  path silently reverts to the timeout that commit `4fb245a` fixed.
