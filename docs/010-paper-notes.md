@@ -942,3 +942,51 @@ complete, so it would never be re-run.
 `structured`x3). 6 partial: `extracted_bm25` 66, `extracted_cosine` 66,
 `extracted_hybrid` 53, `hierarchical_bm25` 67, `hierarchical_cosine` 61,
 `hierarchical_hybrid` 62. Re-scan confirms zero remaining stubs.
+
+## 15. THIRD fabrication event, and why the first safeguard failed (2026-07-28)
+
+Credit on the replacement account ran out at ~22:50 UTC. Same mechanism as
+section 14 (harness marks tasks done while every agent call 401s), so this is
+now three occurrences across three distinct triggers -- crash, credit
+exhaustion, credit exhaustion. Treat fabrication-on-infra-failure as a
+**standing property of the harness**, not an incident class.
+
+**12 fabricated tasks** this time (vs 129), contiguous tails as before:
+`hierarchical_bm25/home` items 27-29 and `hierarchical_hybrid/home` items
+21-29. Quarantined to `archive/fake_stubs_credit_outage_20260728/`; re-scan
+confirms zero stubs remain.
+
+### The safeguard partially failed -- worth recording, because the fix is subtle
+`watchdog3` had a circuit breaker that refused to relaunch any lane whose log
+showed auth errors. It caught exactly one lane and kept relaunching the rest
+in a 60s loop. Cause: `run_split_lane.sh` truncates its own log on start, so
+every relaunched lane presents a clean log to the next pass. **A per-lane,
+log-derived health signal is self-erasing and cannot detect a persistent
+account-level fault.**
+
+`watchdog4` fixes this by checking auth **centrally, once per loop iteration,
+before any relaunch** -- auth is a property of the account, not of a lane's
+log, so truncation cannot defeat it. On failure it kills all lanes and exits
+non-zero rather than waiting, on the principle that an idle stopped run costs
+nothing while a looping one silently corrupts data. Verified against the dead
+key: refuses to launch, 0 lanes started.
+
+### Method implication (extends 14)
+The integrity pass is not optional and must be re-run after **every** infra
+interruption, not once at the end. Detection latency directly bounds the
+damage: ~30 min of looping produced 129 fabricated tasks, ~25 min with a
+partial breaker produced 12.
+
+### State after quarantine
+2,161 / 2,250 valid. 9 cells complete at n=150. 6 partial: `extracted_cosine`
+147, `extracted_bm25` 145, `extracted_hybrid` 139, `hierarchical_bm25` 132,
+`hierarchical_hybrid` 126, `hierarchical_cosine` 122. **89 real tasks
+remain.**
+
+### Cost note for the cost-benefit section
+The final tranche bought only ~9 real tasks before exhausting, implying a tail
+cost far above the ~Rs 34/task blended average measured earlier. Consistent
+with the store-growth effect in section 5: per-task cost rises through a
+category as the memory store fills, so late tasks in the expensive strategies
+are the most costly in the whole grid. Any cost-per-task figure quoted in the
+paper should be presented as a **range across the run**, not a single mean.
