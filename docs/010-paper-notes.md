@@ -990,3 +990,222 @@ with the store-growth effect in section 5: per-task cost rises through a
 category as the memory store fills, so late tasks in the expensive strategies
 are the most costly in the whole grid. Any cost-per-task figure quoted in the
 paper should be presented as a **range across the run**, not a single mean.
+
+**Correction (2026-07-29):** the store-growth claim above is NOT supported by
+the usage log. Memory-side cost per task measured over the whole third-key run
+(436 tasks, Rs 5,858) and over the final tranche alone (27 tasks, Rs 365) is
+**identical at Rs 13.4-13.5/task** -- flat, not rising. The "tail is more
+expensive" inference came from watching credit die, not from measurement.
+Total cost/task using the balance as ground truth is ~Rs 32 (implying
+agent-side inference ~1.4x the logged memory-side cost). Per-task *latency*
+does grow with store size (section 5 / the 18:40 audit) -- cost does not.
+
+## 16. Deep forensic audit (2026-07-29) -- two aggregation-path bugs, one new fabrication variant
+
+Audit going beyond the standard A1.5 pass (which reported clean). Two findings
+were hand-verified before being recorded here; both would have corrupted the
+final analysis silently.
+
+### 16.1 BLOCKER: the aggregator sees only 60 of ~145 tasks per expensive cell
+
+`summary_all.json` is written per `run_shopping.py` invocation, and
+`src/runner.py:196` copies it to the run dir as `raw_output.json`, which is
+what `scripts/aggregate_results.py:150` reads. The category-split lanes
+introduced on 2026-07-26 (`scripts/run_split_lane.sh`, each lane owning a
+disjoint category subset) therefore write **one summary per lane, not per
+cell** -- and only the surviving `__b` lane's summary is picked up.
+
+Verified on disk: every `extracted_*` / `hierarchical_*` `raw_output.json`
+contains exactly **60 rows covering only `beauty` + `home`**, while
+`raw_cosine` and `summarized_cosine` correctly contain 150 rows across all 5
+categories. `hierarchical_cosine` has **no `raw_output.json` at all** (its
+`summary_all.json` was never written).
+
+| cell | tasks on disk | visible to aggregator |
+|---|---|---|
+| extracted_bm25 | 147 | 60 (beauty+home) |
+| extracted_cosine | 149 | 60 (beauty+home) |
+| extracted_hybrid | 141 | 60 (beauty+home) |
+| hierarchical_bm25 | 136 | 60 (beauty+home) |
+| hierarchical_cosine | 128 | **0** |
+| hierarchical_hybrid | 131 | 60 (beauty+home) |
+| the 9 complete cells | 150 each | 150 each (exact) |
+
+**The data on disk is complete and valid** -- this is purely an aggregation
+input defect. Untreated it would run the paired model (A1.1) on a
+`beauty`+`home` subsample for the six expensive cells, and silently violate
+A1.5 item 4 (task-id set equality) while every check still "passed".
+Root cause is our own split-lane design, not the harness.
+
+**Fix: aggregate from `step_results` on disk, not from `summary_all.json` /
+`raw_output.json`.** Also note `results/aggregated_per_task.json` is stale
+(450 rows, `raw_*` only, mtime 2026-07-25).
+
+### 16.2 BLOCKER: quarantined fabricated tasks survive in the aggregation input
+
+`~/quarantine.py` moves `step_results` + `interaction_history` per affected
+task but never touches `summary_all.json`. So the section-15 fabricated tasks
+are still listed as `task_done: true` in the summaries, with `result_file`
+paths pointing at files that no longer exist. Verified:
+
+- `results/hierarchical_bm25_shopping_1785279992604083822/raw_output.json` --
+  3 dead rows (`home_item_27,28,29`)
+- `results/hierarchical_hybrid_shopping_1785279862115601289/raw_output.json` --
+  9 dead rows (`home_item_21`-`29`)
+
+Re-running aggregation today would re-import all 12 fabricated nulls. A third
+dir carries 44 dead rows from the section-14 event and is excluded only by the
+latest-run-wins tiebreak, i.e. by luck. Fixing 16.1 (aggregate from
+`step_results`) fixes this too, since quarantine does remove those.
+
+### 16.3 NEW fabrication variant: it operates per STEP, not per task
+
+The stub detector used so far only inspects `step_1`, so it cannot see a task
+whose step 1 is real and whose later steps are fabricated. Scanning turn counts
+across all 6 steps of all 2,178 tasks found **3 fabricated steps in 2 tasks**:
+
+- `extracted_cosine/beauty/item_7` -- step 5 is 1 turn (`"Ok."` only). Turns
+  per step `[4,7,7,4,1,4]`. Step 4->5 elapsed 21 s vs a 2.42-min median.
+- `hierarchical_cosine/electronics/item_14` -- steps 5 AND 6 are 1 turn.
+  Turns `[4,4,13,4,1,1]`. Step 4->5 elapsed 6 s.
+
+Both are recorded as normal 6-step results with `matched: 2` and pass every
+existing check. Numerically negligible (3 of 13,068 steps) but it proves the
+fabrication mechanism is per-step, so **the integrity pass must scan all 6
+steps**; a longer partial outage would produce many. Recommend excluding these
+2 tasks and noting them.
+
+Also surfaced **two outage windows not previously logged**: 2026-07-26 ~12:33
+and ~19:36-19:46 (the latter accounting for 9 large intra-task gaps across the
+expensive cells).
+
+### 16.4 CLOSED: the `>2048-token raw entry` confound is negligible
+
+Flagged twice as unmeasurable without `--save-trajectories`. It is measurable:
+`wrap_user_prompt`'s output is embedded in the persisted conversation, so
+retrieved entries can be parsed from `interaction_history` with
+`<memory>(.*?)</memory>`.
+
+| cell | uniq entries | median chars | max | >8,192 chars (~2,048 tok) |
+|---|---|---|---|---|
+| raw_cosine | 250 | 3,320 | 7,309 | **0** |
+| raw_bm25 | 250 | 5,246 | 6,849 | **0** |
+| raw_hybrid | 250 | 4,086 | 8,292 | **1 (0.4%)** |
+| summarized_cosine | 250 | 1,886 | 2,697 | 0 |
+| extracted_cosine | 233 | 126 | 341 | 0 |
+| structured_cosine | 950 | 293 | 687 | 0 |
+
+**0-0.4% exposure -- close this confound rather than caveating contrast 1.**
+Labels: measures *retrieved* (top-5) entries not all stored entries; 8,192
+chars is a conservative 4-chars/token proxy; ~250 entries/cell sampled.
+
+### 16.5 Section 13.3 revisited: no summary destruction, but a worse problem
+
+The per-`layer` count proposed in 13.3 is **impossible** -- `metadata["layer"]`
+is never persisted (`build_interaction_history_payload`,
+`run_shopping.py:689-710`; `extract_internal_interaction_artifact` hardcodes
+`"memory_entries": []` at `:562`), and `tmp_tasks` files are verbatim task
+definitions with no memory content.
+
+An entry-size proxy does work (`extracted` entries are 111-341 chars,
+`summarized` 800-2,700):
+
+| cell | uniq entries | median chars | <400 ch (fact-shaped) | >=800 ch (summary-shaped) |
+|---|---|---|---|---|
+| hierarchical_cosine | 245 | 1,884 | **0 (0%)** | 245 (100%) |
+| hierarchical_bm25 | 239 | 1,581 | 96 (40%) | 142 (59%) |
+| hierarchical_hybrid | 240 | 1,748 | 68 (28%) | 172 (72%) |
+| summarized_cosine (ref) | 250 | 1,886 | 0 | 250 |
+
+Two readings: (1) **no evidence of wholesale summary-layer destruction** --
+summary-shaped entries are 59-100% of what `hierarchical` retrieves, so 13.3's
+feared failure mode did not materialise at scale; (2) **under cosine,
+`hierarchical`'s fact layer never surfaces at all (0/245)** and its
+retrieved-size distribution is indistinguishable from `summarized_cosine`
+(median 1,884 vs 1,886). `hierarchical_cosine` is therefore close to a re-run
+of `summarized_cosine` at retrieval time, which materially weakens contrast 2
+for that cell. Caveat: shape is a proxy for the `layer` label, not the label.
+
+### 16.6 QUANTIFIED: resume-replay contamination (was an open confound)
+
+No artifact records "this task was resumed" -- the `"resume"` field in
+`step_results` is just `args.resume` echoed (`run_shopping.py:1150`), true in
+1,116/2,178 tasks and NOT per-task evidence. Two derived signals:
+
+- **Exact lower bound: 2 tasks** (`extracted_bm25/baking/7`,
+  `hierarchical_cosine/baking/17`) -- another item's artifacts interleave
+  inside their step span, impossible without a resume since tasks run serially
+  within a category.
+- **Upper bound: 85 tasks (3.9%)** by intra-task gap >25 min; overcounts,
+  since legitimate `hierarchical`/`grocery` steps routinely take 25-32 min.
+- **`raw_* = 0`, and the cheap non-`raw` cells have at most 1 each.** So
+  **pre-registered contrast 1 (raw vs summarized) has at most one resumed task
+  on either side** -- effectively unaffected.
+- Match-rate comparison gapped-vs-clean within each expensive cell shows no
+  consistent direction, i.e. no detectable resume effect at these n.
+- Zero timestamp inversions within any task.
+
+**Correction to the earlier "Health check" entry:** it claimed replay is
+deterministic for `raw` because entries are stored verbatim. That is false.
+`extract_internal_interaction_artifact` sets `"memory_entries": []`
+(`run_shopping.py:562`), so `backfill_memory_from_artifacts` always takes the
+fallback reconstruction path, which differs from `build_memory_entries`
+(`:807-820`) in three ways: `User Instruction` becomes the last user *message*
+(memory-wrapped prompt included), `Agent Action` becomes raw
+`output_message.content` rather than the parsed action, and `Done` is
+recomputed as `i+1 == len(turns)` (so the last turn is always marked done,
+even on a max-rounds timeout). **All five strategies replay different text.**
+
+### 16.7 Corrections to earlier entries in this document
+
+- **Section 5 per-task timings are wrong.** Measured (step-1 artifact ->
+  `step_results` timestamp): `raw` 3.1-3.6 min (not ~5), `summarized` 8.7-9.0
+  (not ~5), `structured` 8.9-9.7 (not ~15), `extracted` 36.6-37.5 (not
+  ~50-55), `hierarchical` 45.8-49.5 (not ~80 avg). `structured` is
+  approximately equal to `summarized`, not 1.7x it.
+- **Section 13.1's count is low.** The archive
+  (`archive/degradation_logs_20260726/degradation_events.txt`) holds **41,448**
+  events, not 28,829. Per-task lower bounds are ~84/task (`extracted`) and
+  ~44/task (`hierarchical`), not "~19".
+- **Section 13.4 is not "latent".** 7 confirmed tracebacks in
+  `/tmp/lane_8020_memory_server.log` show the exact path
+  (`hybrid_reranker.py:65` -> `store.py:116` -> `llm_client.py:269` ->
+  `AuthenticationError`) escaping the reranker's try and aborting an episode at
+  turn 1 as an ordinary failure. All 7 are in the **discarded** gen-1
+  `extracted_hybrid` lane, so 0 instances in retained data. State "confirmed
+  reachable, 7 observed, all in discarded data".
+
+### 16.8 Degradation rates: best defensible numbers (A1.5 items 1-2)
+
+- **Content filter (item 2).** Lower bound only; the denominator is
+  unrecoverable (`_conflict_stats` dies with the process). Taking the per-lane
+  max of (archive snapshot, current live log) because neither source alone
+  covers the run and they must not be summed: **`extracted_*` >=36,709**,
+  **`hierarchical_*` >=17,385**, total retained **>=54,094** (excluding 5,245
+  on the discarded gen-1 ports). `structured` and `summarized` content-filter
+  counts are **0 exact**.
+- **Rerank fallback (item 1).** **Zero `[hybrid_reranker: ...]` lines exist in
+  any surviving log** (all 15 live logs plus the archive). Report contrast 3 as
+  "no rerank degradation observed in any surviving log; denominator not
+  persisted" -- not as a rate.
+
+### 16.9 Checked and clean (so future audits need not repeat)
+
+- **Cross-cell task-definition identity, strong form:** reconstructed the
+  per-step `(step, target_asin, target_name)` signature from every result file
+  -- **0 mismatches across 150 task_ids x up to 15 cells**, and 0 mismatches
+  against `hf_task_cache` ground truth. No cell ran a stale task definition.
+- All 2,178 `source_file` paths exist and match their own directory.
+- All **13,068** referenced `steps[].log_file` artifacts exist; no step lacks
+  an `interaction_history` file.
+- `total_steps == 6` and `len(steps) == 6` in all 2,178; 0 unparseable; 0
+  `matched > total`; 0 duplicate `step_results`.
+- Item coverage is exactly 0-29 per category, gaps only as contiguous
+  in-flight tails -- consistent with sequential progress, not scattered loss.
+- `summary_all.json` for the **9 complete cells** is exact: n=150, no dupes,
+  every `result_file` exists, `matched_steps` sums match disk recomputation
+  (raw 283/279/260, structured 224/237/245, summarized 224/226/217).
+- No step anywhere has 2 or 3 turns -- the real/fabricated separation is total,
+  as section 9 reported.
+- 30 stale `tmp_tasks` groups remain from quarantine (harmless -- nothing keys
+  off `tmp_tasks` -- but a `tmp_tasks`-based progress count would over-report).
