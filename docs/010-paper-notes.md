@@ -1209,3 +1209,188 @@ even on a max-rounds timeout). **All five strategies replay different text.**
   as section 9 reported.
 - 30 stale `tmp_tasks` groups remain from quarantine (harmless -- nothing keys
   off `tmp_tasks` -- but a `tmp_tasks`-based progress count would over-report).
+
+## 17. `hierarchical` implementation audit (2026-07-29) -- coherent design, defeated by the retrieval method
+
+There is no reference implementation to diff against: `hierarchical` and
+`structured` are labelled "(NEW)" in `docs/001-initial-spec.md:52,56`. Verified
+directly -- Memory Probe (`docs/memory-probe-main/strategies/`) ships only
+`verbatim_rag`, `extracted_facts`, `summarized_episodes` (zero occurrences of
+"hierarch" anywhere in its tree), and MemoryArena's 12 baselines are whole
+third-party products (Letta, Mem0, Zep, GraphRAG...), none a fact-layer +
+summary-layer design. So this audit tests **internal correctness against the
+strategy's own docstring**, not parity.
+
+### 17.1 The headline: this is a design limitation, NOT a coding error
+
+The cosine retrieval path was checked line by line and is **textbook-correct**:
+rows L2-normalised with a zero-norm guard (`src/retrieval/store.py:99-103`),
+query normalised (`:117-119`), clean dot product (`:121`), descending argsort
+and `top_k` slice (`:122`). **No length term, no score inflation, no
+truncation.** `get_embedding` only strips newlines (`src/llm_client.py:281-289`)
+and a 1,900-char summary is far inside `text-embedding-3-small`'s 8k-token
+limit. So section 16.5's 0-of-245 result is not produced by a retrieval bug.
+
+Two upstream causes, both design-level:
+
+1. **Summaries restate the query.** `build_memory_entries`
+   (`third_party/MemoryArena/run_shopping.py:807-820`) embeds
+   `User Instruction: {prompt_source}` verbatim in every chunk, and
+   `SUMMARY_PROMPT` (`src/write_strategies/summarized_episodes.py:29-43`)
+   instructs the model to omit nothing. Each ~1,900-char summary therefore
+   contains a near-verbatim restatement of the WebShop task instruction --
+   which *is* the retrieval query. A summary is close to a paraphrase of the
+   query plus context; a ~130-char extracted fact is a decomposed fragment.
+2. **Cosine has no document-length normalisation; BM25 does.** `BM25Okapi`'s
+   default `b=0.75` (`src/retrieval/bm25_retriever.py:19`) penalises long
+   documents. The two retrieval methods have *opposite* length biases.
+
+**Decisive evidence that this is read-side, not write-side:** conflict
+resolution always calls cosine `store.retrieve`
+(`src/write_strategies/extracted_facts.py:137`) regardless of the cell's
+configured retrieval method, so all three `hierarchical_*` lanes share an
+identical write policy and comparable store composition. `hierarchical_bm25`
+retrieved 40% fact-shaped entries and `_hybrid` 28% (16.5), so facts
+demonstrably exist in the store in quantity. **A 40% -> 0% swing cannot come
+from writes.**
+
+**Framing for the paper:** "the write design is coherent; dense cosine
+retrieval over a single undifferentiated pool structurally prevents the
+precision layer from being read." Not "the code is wrong." Confidence high on
+the mechanism; medium on the relative weight of length-bias vs
+query-restatement, which cannot be separated without further paid embedding
+calls.
+
+### 17.2 Section 13.3's clobbering bug: CONFIRMED BY EXECUTION
+
+Previously reasoned from source; now reproduced on the VM with a stub embedder
+(constant vector so the 0.7 threshold always trips) and a stubbed
+`llm_call_json` returning `UPDATE`:
+
+```
+T1 store: [('e993411d', 'hierarchical', 'summary', 1900 chars)]
+T2:        e993411d  layer=fact  len=22  'User prefers red shoes'
+           SUMMARY DESTROYED: True
+T3 (NOOP): store grew 2 -> 3   # only the summary was added; the fact vanished
+```
+
+Path: `hierarchical.py:29-30` shares one store -> `extracted_facts.py:137`
+unfiltered top-3 makes summaries eligible conflict candidates -> `:140` keeps
+anything `score >= 0.7` -> `:183-187` `store.update(target_id, new_fact)` ->
+`store.py:171-176` replaces `entry.content` outright and re-embeds, **with no
+type, length or layer guard**. A `NOOP` against a summary silently discards the
+fact instead. Both halves reachable; **certain (executed)**. Rare at scale per
+16.5.
+
+**One correction to 13.3, in the implementation's favour.** 13.3 lists
+"`_tag_layer` then relabels it `layer="fact"`" as part of the harm. That
+relabel is **correct** -- after the overwrite the entry genuinely is a fact, so
+the tag is reporting the damage honestly, not compounding it. The harm is
+entirely `store.update`'s unguarded overwrite.
+
+### 17.3 Ordering (facts-then-summary) is CORRECT and should be defended
+
+`ingest_session` writes facts (`hierarchical.py:33`) before the summary
+(`:37`). Within one `add_chunk` the current turn's summary is not yet in the
+store, so a fact can only contend with *prior* turns' entries.
+
+Reversing it would resolve every fact against the summary of the very text it
+was extracted from -- the most similar entry in the store, and one that by
+construction "already fully captures" the fact. That is the worst possible
+input to a 0.7-threshold ADD/UPDATE/NOOP decision: near-certain `NOOP` (fact
+dropped) or `UPDATE` (fresh summary immediately clobbered). Summary-first would
+turn 17.2 from an occasional cross-turn accident into a per-turn certainty.
+Do not "fix" the ordering.
+
+### 17.4 `hierarchical_cosine` is approximately a 5x-cost replication of `summarized_cosine`
+
+Under cosine the fact entries are inert: written, embedded (paid for), never in
+a top-5. Cosine has no corpus statistics -- no IDF, no collection-level
+normalisation -- so adding N never-winning rows leaves the summaries' relative
+ranking bit-for-bit unchanged (`store.py:121-122`). The `hierarchical_cosine`
+top-5 is the `summarized_cosine` top-5 over the same summary set, consistent
+with 16.5's identical median retrieved-entry size (1,884 vs 1,886 chars).
+
+Residual differences are all cost or noise, not signal: occasional summary
+clobbering (17.2) *degrades* the summary set relative to `summarized_cosine`;
+the perturbation is non-deterministic because these calls run at temperature 1
+in practice (13.7); and 16.7 measures `hierarchical` at 45.8-49.5 min/task vs
+`summarized` at 8.7-9.0.
+
+**Report it as a negative result rather than a wasted cell:** a two-layer
+*write* design with a single flat `top_k=5` *read* has no mechanism to exercise
+the second layer, and dense retrieval structurally prefers the coarse layer.
+`hierarchical_bm25` and `hierarchical_hybrid` carry whatever contrast-2 signal
+exists, and *why* they differ (BM25 length normalisation vs cosine's absence of
+it) is the most publishable finding in this component.
+
+### 17.5 The promised diagnostic probe was never possible -- at a deeper level than 16.5 said
+
+16.5 attributed the impossibility to `run_shopping.py`'s artifact payload
+omitting memory entries. The more basic cause: **the store is never serialised
+at all.** `MemoryStore.save_json` / `to_dict` (`src/retrieval/store.py:198-237`)
+have **zero callers** anywhere outside `store.py` (grepped `src/`, `scripts/`,
+including `scripts/serve_memory.py` -- no `save`/`dump`/`atexit` hook exists).
+The store lives only inside the memory-server process and is discarded on exit,
+so `metadata["layer"]` never reaches disk under any configuration.
+
+In memory the tagging is correct: `_tag_layer` (`hierarchical.py:43-48`) reaches
+every entry (every id it receives provably exists -- `_add_fact` returns a fresh
+`store.add` id at `extracted_facts.py:205`, `UPDATE` returns a `target_id`
+`store.update` already confirmed, `NOOP` returns `""` filtered at `:105`), and
+nothing later overwrites `layer` (`store.update`'s `metadata.update()` merges,
+never deletes). Verified empirically over three turns on the VM.
+
+### 17.6 Smaller defects newly found
+
+1. **`_tag_layer` erases sub-strategy provenance.** `hierarchical.py:47` sets
+   `entry.strategy = self.name` ("hierarchical"), overwriting the
+   `"extracted"` / `"summarized"` label `store.add` had just written.
+   `strategy` *is* in `to_dict()`, so this destroys the one
+   layer-discriminating field that would have survived serialisation had
+   serialisation existed. Low severity (moot given 17.5), high confidence.
+2. **No `get_conflict_stats` passthrough.** Verified on the VM:
+   `hasattr(HierarchicalStrategy_instance, 'get_conflict_stats')` is **False**.
+   Any post-hoc rescue of `hierarchical`'s ADD/UPDATE/NOOP rates must reach
+   through the private `strategy._facts`.
+3. **Degradation log lines are mislabelled.** `HierarchicalStrategy` never
+   overrides `name` on its children, so its content-filter prints are emitted
+   under `[extracted_facts: ...]`. The only surviving degradation record
+   (13.5, 16.8) therefore carries the wrong strategy name, and **16.8's
+   `hierarchical_* >= 17,385` figure rests on lane/port attribution alone** --
+   state that in methods.
+4. **`ingest_session` can return the same id twice** (`hierarchical.py:41`) if
+   two facts in one turn `UPDATE` the same target, contradicting
+   `BaseStrategy.ingest_session`'s "IDs that were created" contract.
+   `_tag_layer` running twice is harmless. Low severity.
+5. **BM25 index staleness hits `hierarchical` hardest.** 13.7 notes
+   `store.update` doesn't invalidate the BM25 index (rebuild triggers on size
+   change only, `bm25_retriever.py:29`). `hierarchical` has the most `update`
+   traffic *and* the largest text deltas (1,900 -> 130 chars), so
+   `hierarchical_bm25` scores stale text more consequentially than
+   `extracted_bm25` does.
+6. **`SIMILARITY_THRESHOLD = 0.7`** (`extracted_facts.py:64`) was tuned for a
+   fact-vs-fact store in Memory Probe. In a mixed store where summaries restate
+   both the query and each other, it is a much looser gate than intended --
+   inherited constant, novel context.
+
+### 17.7 The one test cannot fail on the main defect
+
+`tests/write_strategies/test_hierarchical.py` passes and is correct, but covers
+**only the empty-store path**: `_extract_facts` is stubbed to a single fact
+against an empty store, so `_resolve_conflict` short-circuits at
+`extracted_facts.py:132` and the entire conflict branch -- all of 17.2 -- is
+never exercised. Added to `docs/014` as a required regression test.
+
+### 17.8 Checked and found correct
+
+- Cosine implementation (17.1): correct normalisation both sides, zero-norm
+  guarded, correct top-k. No scoring bug.
+- `_tag_layer` reaches every entry and is never overwritten (17.5).
+- Facts-before-summary ordering is the safe choice (17.3).
+- Composition over re-implementation (`hierarchical.py:29-30`) does what the
+  docstring claims -- prompt fixes to `extracted_facts` /
+  `summarized_episodes` propagate, no drift. **The shared *store* is the
+  problem, not the shared *code*.**
+- `NOOP` -> `""` -> filtered by `if entry_id:` (`extracted_facts.py:105`) is a
+  correct sentinel; no empty id ever reaches `_tag_layer`.

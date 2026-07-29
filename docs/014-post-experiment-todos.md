@@ -122,6 +122,91 @@ evidence for the counts reported in `docs/010` 13.1.
 
 ---
 
+## 4b. BLOCKERS before any number is reported (found 2026-07-29, docs/010 s16)
+
+These two are the highest priority of anything in this file: they corrupt the
+final analysis silently, and every existing integrity check still "passes".
+
+### 4b.1 Rebuild aggregation to read `step_results`, not `summary_all.json`
+`scripts/aggregate_results.py:150` reads each run dir's `raw_output.json`,
+copied by `src/runner.py:196` from MemoryArena's `summary_all.json`. That file
+is written **per `run_shopping.py` invocation**, and the category-split lanes
+(`scripts/run_split_lane.sh`) each own a disjoint category subset -- so each
+cell has several partial summaries and only one is picked up.
+
+Verified on disk: every `extracted_*` / `hierarchical_*` `raw_output.json` has
+exactly **60 rows covering only `beauty`+`home`** (vs 147-149 tasks actually on
+disk); `hierarchical_cosine` has **no `raw_output.json` at all**. The 9 complete
+cells are correct at 150.
+
+Untreated this runs the paired model (012 A1.1) on a `beauty`+`home` subsample
+for the six expensive cells while silently violating A1.5 item 4.
+
+**Fix:** aggregate from `step_results/*.json` on disk. **Validate the rewrite
+against the 9 complete cells first** -- their `summary_all.json` matched_steps
+sums are known-exact (raw 283/279/260, structured 224/237/245, summarized
+224/226/217), so a correct rewrite must reproduce them.
+Also regenerate `results/aggregated_per_task.json` (currently stale: 450 rows,
+`raw_*` only, mtime 2026-07-25).
+
+### 4b.2 Quarantine must also purge the summaries
+`~/quarantine.py` moves `step_results` + `interaction_history` but never touches
+`summary_all.json`, so quarantined tasks survive in the aggregation input with
+`result_file` paths pointing at moved files. Verified: 3 dead rows in
+`results/hierarchical_bm25_shopping_1785279992604083822/raw_output.json`
+(`home_item_27,28,29`) and 9 in
+`results/hierarchical_hybrid_shopping_1785279862115601289/raw_output.json`
+(`home_item_21`-`29`). Fixing 4b.1 fixes this too; if aggregation keeps reading
+summaries, quarantine must regenerate them.
+
+### 4b.3 Integrity pass must scan all 6 steps, not just step 1
+Fabrication operates **per step** (docs/010 16.3): `extracted_cosine/beauty/
+item_7` has a fabricated step 5, `hierarchical_cosine/electronics/item_14` has
+fabricated steps 5 and 6. All three pass every current check because step 1 is
+real. Update `~/integrity.py` accordingly, and **exclude those 2 tasks**
+(report n=148/149 for those cells rather than keeping them silently).
+
+## 4c. `hierarchical` fixes (docs/010 s17) -- do these together or not at all
+
+Ordering matters: fixing the content filter (item 1) makes conflict resolution
+run more often, which *increases* the clobbering in 4c.1.
+
+### 4c.1 Guard `store.update` against cross-layer overwrites
+Confirmed by execution (docs/010 17.2): a 22-char fact replaced a 1,900-char
+summary. `src/retrieval/store.py:171` overwrites `entry.content`
+unconditionally. Either give the fact and summary layers separate stores, or add
+an `exclude_layer` filter to `MemoryStore.retrieve` so conflict resolution only
+ever considers fact entries (`src/write_strategies/extracted_facts.py:137`).
+Note a `NOOP` against a summary silently drops the fact -- handle both branches.
+**Do NOT change the facts-before-summary ordering** (17.3): it is the safe
+order, and reversing it makes the bug per-turn certain.
+
+### 4c.2 Add the regression test that would have caught it
+`tests/write_strategies/test_hierarchical.py` covers only the empty-store path,
+so `_resolve_conflict` short-circuits and the whole conflict branch is
+untested -- the one test **cannot fail on the main defect** (17.7). Add a case
+with a pre-populated store containing a summary entry, asserting a fact never
+overwrites it.
+
+### 4c.3 Persist the store so `layer` is recoverable
+`MemoryStore.save_json` / `to_dict` have **zero callers** (17.5), so
+`metadata["layer"]` never reaches disk and the "diagnostic probe" the docstring
+promises is impossible. Dump the store per task (or expose it via the memory
+server) if the layer analysis is wanted. Also stop `_tag_layer` overwriting
+`entry.strategy` (`hierarchical.py:47`), which erases the
+`extracted`/`summarized` provenance that *is* already in `to_dict()` (17.6.1).
+
+### 4c.4 Fix the mislabelled degradation logs
+`HierarchicalStrategy` never overrides `name` on its children, so its
+content-filter prints appear as `[extracted_facts: ...]` (17.6.3). Until fixed,
+docs/010 16.8's `hierarchical_* >= 17,385` rests on lane/port attribution alone
+-- say so in methods. Also add a `get_conflict_stats` passthrough (17.6.2).
+
+### 4c.5 Reconsider `SIMILARITY_THRESHOLD` for mixed-granularity stores
+`0.7` (`extracted_facts.py:64`) was tuned by Memory Probe for a fact-vs-fact
+store. In `hierarchical`'s mixed store, where summaries restate both the query
+and each other, it is a much looser gate than intended (17.6.6).
+
 ## 5. Smaller items
 
 - **Query-time failure asymmetry** (`docs/010` 13.4): `cosine`/`hybrid` make a
