@@ -1876,3 +1876,40 @@ we are keeping**. Either add an output-suffix option to the generator
 (`results/shopping/raw_cosine__bridge`) or archive-then-restore. Prefer the
 suffix -- archive/restore invites exactly the kind of manual-move mistake that
 would silently destroy a completed cell.
+
+#### 20.7a Result of the log grep: INCONCLUSIVE, and permanently so (2026-07-31)
+
+Ran the §20.7 action immediately. Outcome: **cannot be answered
+retrospectively.**
+
+Surviving `/tmp/lane_*_memory_server.log` files from B1: only three
+(`lane_8000`, `lane_8130`, `lane_8140`), and all three are `extracted` /
+`hierarchical` lanes (1,709 / 3,072 / 1,935 `[extracted_facts: ...]` filter
+prints respectively). Grep for `[summarized:` and `[structured:` returns
+**zero across every surviving log** -- but that is a null result from logs of
+lanes that never ran those strategies, so it carries no information. Every
+`summarized_*` and `structured_*` lane log was truncated on relaunch during
+B1 (`run_split_lane.sh` opens with `>`), and B2 has now overwritten ports
+8010-8120.
+
+This cannot be recovered later: the guardrail change (§19) is account-wide, so
+the B1 filtering condition no longer exists to be re-tested.
+
+**Consequence for the write-up.** State that the content-filter degradation is
+*measured* for `extracted`/`hierarchical` (§13.1) and *unmeasured* for
+`summarized`/`structured` in B1, rather than implying the latter were clean.
+Both call filter-prone prompts and both degrade silently to `[]`, so a
+non-zero rate is possible and simply unknown. This is a limitation of our
+instrumentation at the time, and it is exactly what the telemetry added in
+§19/docs-014-4 prevents going forward -- B2 records `content_filtered` for
+every strategy exposing counters.
+
+**Weak indirect evidence, offered as nothing more:** `summarized` (24.7%) and
+`structured_cosine` scored *above* `extracted` (22.9%) in B1, which is not
+what one would expect if their write path had also been failing at
+`extracted`'s ~100% rate. Suggestive, not probative -- the strategies differ
+in too many other ways for this to bound the rate.
+
+**Do not** re-frame §20.1's "7 clean cells" as verified. The accurate phrasing
+is "7 cells whose code was unchanged in B2", which is a statement about code,
+not about degradation.
