@@ -68,8 +68,26 @@ CONFLICT_TOP_K = 3
 class ExtractedFactsStrategy(BaseStrategy):
     name = "extracted"
 
-    def __init__(self, store):
+    def __init__(self, store, conflict_filter=None):
+        """
+        conflict_filter: optional predicate(entry) -> bool. Only entries it
+        accepts may be offered to the conflict resolver as candidates.
+
+        This exists for `hierarchical`, which shares ONE MemoryStore between
+        its fact and summary layers. Without it, conflict resolution can
+        retrieve a *summary* as a candidate and then either overwrite it with
+        a one-line fact (UPDATE branch) or discard the fact as redundant
+        (NOOP branch) -- both confirmed in production, see docs/010 17.2.
+        Filtering candidates BEFORE the resolver sees them fixes both branches
+        at once, which is why the guard lives here rather than around
+        store.update().
+
+        Defaults to None so standalone `extracted` behaviour is bit-for-bit
+        unchanged -- it is a verbatim port of Memory Probe's strategy and must
+        stay comparable (docs/010 13.1).
+        """
         super().__init__(store)
+        self._conflict_filter = conflict_filter
         self._conflict_stats: Dict[str, int] = {
             "add": 0,
             "update": 0,
@@ -133,8 +151,16 @@ class ExtractedFactsStrategy(BaseStrategy):
             self._conflict_stats["no_conflict"] += 1
             return self._add_fact(new_fact, speakers, fact_type)
 
-        # Retrieve top-k similar existing memories
-        similar = self.store.retrieve(new_fact, top_k=CONFLICT_TOP_K)
+        # Retrieve top-k similar existing memories. When a layer filter is
+        # active we over-fetch first, so that filtered-out entries do not eat
+        # into the CONFLICT_TOP_K budget and starve the resolver of real
+        # candidates. With no filter the call is identical to before.
+        if self._conflict_filter is None:
+            similar = self.store.retrieve(new_fact, top_k=CONFLICT_TOP_K)
+        else:
+            similar = self.store.retrieve(new_fact, top_k=CONFLICT_TOP_K * 3)
+            similar = [s for s in similar if self._conflict_filter(s["entry"])]
+            similar = similar[:CONFLICT_TOP_K]
 
         # Check if any exceed the similarity threshold
         conflicts = [s for s in similar if s["score"] >= SIMILARITY_THRESHOLD]

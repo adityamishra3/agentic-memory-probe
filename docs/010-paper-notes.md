@@ -43,6 +43,15 @@ right one for the right task.
 
 ## 2. Real discrepancy worth investigating: our PS is much lower than theirs
 
+> **PARTIALLY SUPERSEDED — see §18 (2026-07-30), which re-verified this
+> section against the PDF.** Two corrections: (i) the reference turn budget
+> is **20** (paper, Appendix B.1.1 p20), not the 25 quoted below from
+> `setup_web_shopping.md` — that 25 is the *code default*, and the setup doc
+> disagrees with the paper it documents; (ii) `max_steps` should **no longer
+> be presented as the leading explanation** — §18.5 shows it cannot carry a
+> ~24pt gap. The discrepancy itself is confirmed real and, as of §18,
+> unexplained.
+
 Our pilot's Progress Score (matched_steps/total_steps) ranged **0.033-0.367**
 across the 15 configs. MemoryArena's own memory/RAG baselines ranged
 **0.27-0.54** (their lowest, ReasoningBank, was 0.27) — our entire range
@@ -1394,3 +1403,438 @@ never exercised. Added to `docs/014` as a required regression test.
   problem, not the shared *code*.**
 - `NOOP` -> `""` -> filtered by `if entry_id:` (`extracted_facts.py:105`) is a
   correct sentinel; no empty id ever reaches `_tag_layer`.
+
+## 18. Verification against the MemoryArena paper PDF (2026-07-30, post-completion)
+
+Grid finished at 2,250/2,250 (15 cells x n=150). Final step-match rates from
+`~/aggregate_from_disk.py` (validation gate passed — reproduced all 9
+known-exact `matched_steps` sums): marginals **raw 30.4% > structured 26.1% >
+summarized 24.7% > hierarchical 23.1% > extracted 22.9%**; retrieval
+**cosine 26.0% / bm25 25.4% / hybrid 25.0%**; per-cell range 22.3–31.4%;
+SR 3/2250 (0.13%).
+
+All page/table citations below were read directly from `memory-arena.pdf`
+(pages 3, 7, 20) — not from a secondhand summary, and not from this
+document's own earlier sections.
+
+### 18.1 Our metric IS their metric — for this task, and only because |S_i| is constant
+
+Paper, §4.2 p7, Eq. 5:
+
+> PS_{S_i} = |s_i^pass| / |S_i| ,   PS = (1/N) Σ_i PS_{S_i}
+
+So their PS is a **macro-average over tasks of per-task subtask-pass
+fractions**. Ours is a **pooled** `sum(matched_steps)/sum(total_steps)`.
+These differ in general. They coincide here:
+
+- **Table 2, p3**: Bundled Web Shopping has `#min ST = 6` **and** `#max ST = 6`
+  — every task has exactly 6 subtasks. Also `#T = 150`, avg trace length 41.5k
+  tokens.
+- Our own integrity pass (§13, §16) confirms `total_steps == 6` universally.
+- With a constant denominator, `mean(k_i/6) == Σk_i / Σ6` exactly.
+
+**Therefore our percentages sit on the same scale as their Table 3 PS column.**
+There is no metric-definition escape hatch for the gap in §2, and the paper
+must not claim one.
+
+Supporting checks:
+- **No partial credit on BWS.** §4.3 p7 / Table 3 caption: sPS (soft Process
+  Score) was introduced *only* for Group Travel Planning "as PS is all
+  near-zero" there. The BWS PS column is hard/binary per subtask.
+- **Pass predicate.** Their harness computes it: `run_shopping.py:1040-1046`
+  sums `step["match_ground_truth"]` into `matched_steps`/`total_steps`, and
+  `build_global_summary:1247` pools them the same way we do. We run their
+  harness, so we inherit their criterion by construction.
+- **Caveat to disclose:** the paper's prose never spells out the per-subtask
+  pass predicate — §4.2 says only "the fraction of subtasks that are correctly
+  completed." The GT-ASIN-equality operationalisation comes from the vendored
+  code, not the PDF. A reader cannot verify metric equivalence from the paper
+  alone; say so rather than asserting equivalence flatly.
+
+### 18.2 Table 3 (p7) per-system BWS values — §1 confirmed exactly
+
+Verified row by row, including §1's "best 0.12" detail. SR / PS:
+
+| System | Mem type | SR | PS |
+|---|---|---|---|
+| GPT-5.1-mini (long ctx) | 0D | 0.01 | 0.58 |
+| GPT-4.1-mini | 0D | 0.00 | 0.43 |
+| Gemini-3-Flash | 0D | 0.12 | 0.76 |
+| Claude-Sonnet-4.5 | 0D | 0.12 | **0.79** |
+| *Long Context Avg* | | *0.06* | *0.64* |
+| Letta | 1D | 0.00 | 0.50 |
+| Mem0 | 1D | 0.00 | 0.45 |
+| Mem0-g | 2D | 0.00 | 0.43 |
+| ReasoningBank | 1D | 0.00 | 0.27 |
+| *Memory Avg* | | *0.00* | *0.41* |
+| BM25 | 0D | 0.00 | 0.56 |
+| Text-Embedding-3-Small | 0D | 0.00 | 0.55 |
+| MemoRAG | 1D | 0.00 | 0.54 |
+| GraphRAG | 2D | 0.00 | 0.52 |
+| *RAG Avg* | | *0.00* | *0.54* |
+| *All Method Avg* | | *0.02* | *0.52* |
+
+**New observation with framing value:** their BM25 and Text-Embedding-3-Small
+rows are labelled **0D**, i.e. they classify flat retrieval over verbatim
+chunks as "raw context without any processing" — the same tier as
+long-context. This is direct textual support, in their own taxonomy, that our
+`raw` strategy is a legitimate do-nothing baseline rather than a strawman.
+
+**Our reference class is BM25 = 0.56 and Text-Embedding-3-Small = 0.55**
+(flat store + top-k retrieval, same mechanism as our cells) — *not* the
+long-context average of 0.64. §2 compared against the wrong rows.
+
+### 18.3 "Simpler wins" is consistent with the paper — it is the paper's own finding
+
+Named subsection, p8: **"External Memory and RAG Systems Are Not Universally
+Beneficial."** Verbatim:
+
+> "We find that augmenting GPT-5-mini with external memory or RAG does not
+> consistently outperform using the model's full long-context history alone.
+> We attribute this outcome to two forms of mismatch. First, a *representation
+> mismatch*: long-context agents reason over a self-consistent, verbatim
+> interaction history, whereas external memory systems typically return
+> compressed, segmented, reordered, or lossy information that may not align
+> well with in-context learning over raw context. Second, a *training
+> mismatch*: external memory systems are not jointly optimized with the task
+> agent... Consequently, pairing strong long-context agents with external
+> memory does not reliably produce a '1 + 1 > 2' effect."
+
+Their Table 3 BWS ordering is monotone in abstraction:
+0D (0.64/0.56/0.55) > 1D (0.54, 0.50, 0.45, 0.27) > 2D (0.52, 0.43).
+Also §4.4 p8: "In tasks that require precise reuse of earlier subtask
+information... retrieval-based approaches are consistently more robust than
+agents with external memory that rely on heavier information consolidation and
+abstraction." Figure 13 p23 is a case study: BM25 top-k drops the "Compact"
+attribute from Step 2; the long-context model retains it.
+
+**How far the analogy holds — state this precisely, do not overclaim:**
+- Their contrast varies **two** things at once: degree of processing AND
+  whether retrieval happens at all (0D long-context does no retrieval).
+- Ours holds retrieval fixed (top-5, three methods) and varies **only** the
+  write side.
+- So our `raw` is **not** their long-context baseline; it is their BM25 /
+  Text-Embedding-3-Small row.
+- **This is the contribution:** their "representation mismatch" hypothesis
+  predicts verbatim > compressed *at fixed retrieval*, and our 5x3 grid is the
+  direct test their design confounds. Frame it as isolating their variable,
+  not as replicating their result.
+
+Their within-paper ordering (2D <= 1D <= 0D) also mirrors our marginals.
+
+### 18.4 Configuration parity — what actually deviates
+
+From Appendix **B.1.1, p20** ("Experiment Settings", Bundled Web Shopping),
+read directly:
+- **`max_rounds = 20`** — "We cap the single-step interaction rounds at
+  max_rounds=20." `max_tokens = 4096`, "default sampling parameters."
+- Memory injected into a `<memory_context>` block prior to each decision;
+  memory updated from the interaction trajectory at the end of each
+  single-step episode.
+- **B.1 p17:** "we retrieve memory **once at the beginning of each subtask**
+  (i.e., session-level memory)." **We match this** — `run_shopping.py:919`
+  guards injection with `not memory_injected`. NOT a deviation; previously
+  unverified.
+
+| Item | Paper | Ours | Status |
+|---|---|---|---|
+| Turn cap | **20** (B.1.1 p20) | 12 | **deviation, 40% cut** |
+| Tasks | 150 (Table 2 p3) | 150 | match (their *full* test set) |
+| Categories | 5 (Table 2 p3) | 5 | match |
+| Retrieval frequency | once/subtask (B.1 p17) | once/subtask | match |
+| Subtasks per task | 6 (Table 2 p3) | 6 | match |
+| Options per subtask | 5 (1 GT + 4 disturbances, Fig 8 p17) | 5 | match |
+| Agent model | see below | `gpt-5-mini` | ambiguous |
+| BWS top-k | **not stated in paper** | 3 (`rag.py`, code-only) | unverifiable |
+
+**Correction to §2:** the citable reference budget is the paper's **20**, not
+`setup_web_shopping.md`'s 25 (which is the code default, `run_shopping.py:239`
+mapping `max_steps` -> `args.max_rounds`, consumed at `run_shopping.py:917`).
+So the deviation is **12 vs 20**, a 40% cut, not 52%. §2 cited a setup doc that
+disagrees with the paper it documents.
+
+**The paper contradicts itself on the agent model.** Table 3 caption and p7 say
+"GPT-5.1-mini"; but p8 §4.3 says "augmenting **GPT-5-mini**", B.1.2 lists
+GPT-5-mini among evaluated models, and Figures 12, 13, 16, 17 all label models
+"GPT-5-mini". Report the inconsistency; do **not** claim our `gpt-5-mini` is
+either a deviation or a match — it is unresolvable from the PDF, and it may be
+*closer* to what they ran than Table 3's caption implies.
+
+Note also **`top_k` for BWS is never stated in the paper.** The B.1.2 p20
+"top k = 5" belongs to Progressive Web Search, not BWS. Our comparability note
+on `rag.py`'s top_k=3 rests on code alone — say so.
+
+### 18.5 The absolute gap is REAL, LARGE, and UNEXPLAINED — this is the honest limitation
+
+Each subtask presents **5 options, 1 correct** (Fig 8 p17: "1 Ground Truth + 4
+Disturbances, order shuffled"). **Random guessing scores ~20% PS.**
+
+Our full grid spans **22.3–31.4%**. Their comparable RAG rows are **55–56%**.
+Our best cell (`raw_cosine`, ~31%) is below their *worst* RAG system (GraphRAG
+0.52) and barely above chance.
+
+Candidate explanations, weighed honestly:
+
+1. **`max_steps` 12 vs 20 — demote this.** It is directionally right but cannot
+   carry ~24 points. Our Phase A data: median 4 turns, mean 6.1, 92% of 178
+   real episodes converged at <=12. And Figure 12 p22 shows *their* agent's
+   dominant failure mode is **satisficing** — buying Option 1 without exploring
+   — which does not need 20 turns either. A 40% cut to a rarely binding ceiling
+   is a weak explanation. **Stop presenting it as leading.**
+2. **`gpt-5-mini` vs `gpt-5.1-mini`** — unresolvable; the paper is
+   self-inconsistent (18.4).
+3. **Our own documented defects** (§13.1 content filter / 28,829 events, §13.2
+   structured JSON vs whitespace BM25, §13.3 hierarchical clobbering, §13.6
+   raw's larger injected payload) are stronger candidates for the *between-cell*
+   pattern — **but all are strategy-specific and none touch `raw_cosine`.**
+4. **Unexplained residual.** The ~24pt `raw_cosine` (31%) vs
+   Text-Embedding-3-Small (55%) gap survives every explanation above: their
+   harness, their task set, their n=150, their metric, same retrieval family.
+   Not excluded: BWS top-k (theirs unstated), the prompt / action-format path,
+   their `context_window` setting.
+
+**Paper handling:** report this in Limitations as a genuine unexplained
+discrepancy with the numbers above. Do **not** attribute it to `max_steps`.
+See 18.7 for why disclosing it does not undermine the study.
+
+**Caveat that cuts against us:** at ~26% pooled PS the agent is near chance, so
+the ordering among our 15 cells is measured in a lower-signal regime than their
+55% regime. Our 8pt raw-vs-extracted marginal gap does clear the ~4pp SE from
+§3, so it is real — but the platform is weaker than theirs.
+
+### 18.6 Paper content that SUPPORTS our choices
+
+- **Near-zero SR is expected and citable.** §4.3 p7: "all methods achieve low
+  SR and PS, with two environments exhibiting near-zero SR." 12 of their 13
+  systems scored exactly 0.00 on BWS. Our 3/2250 (0.13%) is consistent.
+  **But note their two 0.12 outliers** (Gemini-3-Flash, Claude-Sonnet-4.5)
+  prove BWS SR is *not* floored — it is model-capability-bound. That is an
+  argument that our model choice is a real factor, not a nuisance.
+- **They independently justify reporting step-level PS over SR.** §4.3 p7:
+  "while agents can make some progress on individual subtasks, they fail to
+  integrate these partial successes into globally consistent solutions
+  dramatically." Cite this for our decision (§16) to treat step-match rate
+  rather than `overall_success` as the primary outcome. Note they frame PS as
+  "a fine-grained signal of partial progress" — a diagnostic, not a headline.
+- **They report no error bars, no CIs, no significance tests** in Table 3 or
+  Table 4. BWS uses "default sampling parameters" (B.1.1 p20) — i.e. **their
+  BWS numbers are single-run at default temperature with no variance
+  reported.** Two consequences: (i) any 1–5pt difference between their rows is
+  weakly supported; (ii) our own unmeasured run-to-run variance (§"Still-open
+  items") is a limitation **shared with the source paper**, not one we are
+  uniquely exposed to. Say this explicitly — our pre-registered mixed-effects
+  analysis (docs/012) is *more* rigorous than the source paper's, and that is
+  worth stating.
+
+### 18.7 A defensible DISAGREEMENT with the paper (contribution, not error)
+
+Their §4.5 p8 (with Table 4 p8, Table 5 p21) explicitly claims: "More complex
+memory mechanisms (e.g., 2D) do not necessarily incur higher task execution
+time." Their BWS latencies: long-context fastest (GPT-5.1-mini 95s/subtask,
+570s/task), RAG mid (BM25 134/804), memory agents slowest (Letta 219/1314).
+
+**Our §5 measurements contradict this** — a monotone ~10x cheap-to-expensive
+gradient that *widens* with store size. Same task, same metric family, larger
+n, and a pre-registered design. This is a substantive, data-backed disagreement
+with a published claim and is better cost-benefit material than agreeing with
+them. Frame it as such.
+
+### 18.8 Free analysis we can still run (no new API spend)
+
+**Per-depth decay replication.** Figure 3a p6 and §4.4 p8 report SR@k declining
+monotonically with subtask depth k=1..6, "no method maintaining a consistent
+flat region," interpreted as **belief drift** (§4.6 p9). Our `step_results`
+already carry per-step `match_ground_truth` for all 2,250 tasks, so this is a
+pure re-analysis. Their representation-mismatch hypothesis (18.3) predicts
+**`raw`'s advantage should GROW with depth**. Confirming or refuting that is a
+direct test of their proposed mechanism and costs nothing. High priority.
+
+## 19. Content filter RESOLVED via Azure guardrail (2026-07-31)
+
+§13.1 recorded 28,829 content-filter events silently reducing `extracted`
+(and `hierarchical`) to append-only. §docs/014 §1 established the trigger is
+the retrieved WebShop **content**, not the prompt wording (verbatim prompt +
+clean synthetic fact = 6/6 pass; verbatim prompt + real observation text =
+6/6 filtered), so paraphrasing was ruled out as a fix.
+
+**Fix applied (user, Azure AI Foundry):** a guardrail named
+`memory-arena-guardrail` bound to the `gpt-5-mini` and
+`text-embedding-3-small` deployments. Prompt Shields / jailbreak detection is
+**absent from the control set entirely** (i.e. off); the four content-harm
+categories remain at **"Lowest blocking"** with action Block. No code change,
+so the **verbatim Memory Probe prompt runs unmodified** — strictly better for
+parity than any paraphrase.
+
+**Verification (`~/filter_measure.py`, real observation text harvested from
+`interaction_history` on disk, verbatim prompt):**
+
+| Run | N | filtered | note |
+|---|---|---|---|
+| Baseline, 2026-07-26 | 6 | **6/6 (100%)** | pre-guardrail |
+| `filter_test2.py` #1 | 6 | 2/6 | during propagation |
+| `filter_test2.py` #2 | 6 | 1/6 | during propagation |
+| `filter_diag.py` x2 | 12 + 12 | 0/24 | 12 longest samples |
+| `filter_measure.py` | 48 | **0/48** | stratified across full length range |
+
+Final: **0/48, 95% Wilson CI [0.0%, 7.4%]**, content lengths 321–24,546 chars
+(mean 3,356) spanning the whole observed distribution. 72 consecutive passes
+across the last three runs.
+
+**Methodological notes worth keeping:**
+- The residual was briefly **stochastic** — identical content passed in one
+  run and blocked in another (2/6, then 1/6, then 0/24). This is why the
+  small-N tests disagreed, and why the estimate was redone at N=48 with an
+  interval rather than trusting a 6-sample result. Attributed to guardrail
+  propagation delay, since it decayed monotonically to zero and has not
+  recurred.
+- **The CI upper bound is 7.4%, not 0.** N=48 cannot rule out a low-single-digit
+  residual. Report the measured rate as `0/48 (95% CI 0–7.4%)`, not as
+  "eliminated".
+- Azure reported **no category** on the pre-guardrail blocks
+  (`content_filter_result` empty), consistent with a jailbreak/prompt-shield
+  trigger rather than a content-harm category — matching the §13.1 diagnosis.
+- Instrument the counters (docs/014 §4) before the re-run so the *next* run's
+  degradation rate is measured from telemetry rather than scraped logs.
+
+**Consequence for the re-run:** the blocker on docs/014 §1 is cleared. But
+per docs/014 §4c, fixing this **increases** the incidence of the
+`hierarchical` summary-clobbering bug (§17.2) because that bug only fires on
+the `UPDATE` branch, which was previously almost never reached. The
+`hierarchical` store-separation fix and the `structured` BM25 fix (§13.2)
+must land **before** any cell is re-run, and all affected cells should be
+re-run as **one temporal batch** to avoid confounding batch effects with the
+fixes.
+
+## 20. Two-batch design: what to disclose, and how much weight to give it (2026-07-31)
+
+The re-run (§19) does not cover all 15 cells. Budget allows ~1,250 tasks, not
+2,250, so the final grid is assembled from **two temporal batches**.
+
+### 20.1 Batch composition
+
+| Batch | Cells | Conditions |
+|---|---|---|
+| **B1** (2026-07-24 → 07-30) | `raw_*`, `summarized_*`, `structured_cosine` (7 cells) | original code; pre-guardrail filter; Azure resource #1/#2 |
+| **B2** (2026-07-31 → ) | `extracted_*`, `hierarchical_*`, `structured_{bm25,hybrid}` (8 cells) | filter relaxed (§19); `hierarchical` layer separation, `structured` plain-text content, persisted counters |
+| **Bridge** | `raw_cosine` @ n=50 | unchanged code, re-run in B2 to *measure* the batch effect |
+
+Full re-run of all 15 cells was considered and **rejected on cost** (2,250
+tasks ~ Rs 30,000 vs ~Rs 18,000 available), not on methodological grounds.
+Record that it was a budget constraint, not an oversight.
+
+### 20.2 Why the confound is tolerable — the direction argument
+
+The B1/B2 split is **not** random with respect to write strategy, so strategy
+is partly confounded with batch. Three things bound the damage:
+
+1. **The confound runs AGAINST our own headline.** Every B2 fix makes the
+   *processed* strategies stronger (conflict resolution restored, summaries no
+   longer clobbered, BM25 actually matching), while `raw` keeps its
+   unimproved B1 result. If `raw` still wins, it wins despite handicapping
+   itself. A confound biased against the author's conclusion is a footnote;
+   one biased toward it would be fatal. We are in the first case.
+2. **The paired design absorbs the dominant variance component.** All cells
+   run the identical 150 `task_id`s and the pre-registered model
+   (docs/012 A1.1) carries a `(1 | task_id)` random intercept, so task
+   difficulty is controlled *within* task. Batch cannot masquerade as task
+   difficulty.
+3. **The bridge converts argument into measurement.** Points 1-2 are
+   reasoning; a reviewer can still ask "is B2 simply easier?" The 50-task
+   `raw_cosine` replication answers empirically for ~Rs 670.
+
+### 20.3 What is genuinely weakened — state these, do not hide them
+
+- **Retrieval marginals** (cosine 26.0 / bm25 25.4 / hybrid 25.0) pool across
+  both batches, so they are the most batch-contaminated numbers we report.
+  The spread is ~1pp and likely not significant regardless -- say so rather
+  than implying a clean null.
+- **Precise effect sizes** are softer than the *ordering* is. Prefer reporting
+  the ordering and the paired contrasts over headline point estimates.
+- **The C0 interaction test** (docs/012) compares cells directly and is the
+  single most batch-exposed analysis in the plan.
+
+### 20.4 Disclosure: required, but proportionate
+
+Not disclosing is not an option -- the cells are not from one uniform run, and
+a reader discovering that independently is far more damaging than a stated
+limitation. But it warrants **two sentences in Methods** (batch composition +
+what changed between them) and **one line in Limitations** (residual
+confound, bounded by the bridge result). It is not a section, and it is not an
+apology. Papers routinely report multi-batch execution; combined with the
+bridge it reads as rigor.
+
+### 20.5 The re-run may overturn the current headline -- that is correct
+
+Fixed `extracted` / `hierarchical` could overtake `raw`. As of B1 those two
+arms measure our defects (§13.1, §13.3, §17.2), not the strategies, so the
+current ordering is not yet evidence about the strategies themselves. If the
+ordering changes, report the changed ordering. Do not treat the B1 result as
+the finding to be defended.
+
+### 20.6 Bridge acceptance criterion -- set BEFORE seeing the result
+
+`raw_cosine` B1 = 31.4% step-match (n=150). Bridge is n=50, so the 95% CI is
+roughly +/-13pp.
+
+- Bridge within ~10pp of 31.4% -> batch effect not detectable at this power;
+  report as such and proceed.
+- Bridge outside that -> do **not** quietly proceed. Escalate: either re-run
+  the B1 cells or report the grid as explicitly two-batch with no pooled
+  marginals.
+
+State plainly that n=50 detects a **gross** shift only; it is a smoke test,
+not an equivalence test. Fixing this criterion in advance is what keeps it
+from becoming a post-hoc rationalisation.
+
+## 21. BM25 is degenerate on small stores -- found while fixing 13.2 (2026-07-31)
+
+Discovered while writing the regression test for the `structured` JSON
+tokenisation bug: a 2-record store returned **score 0.0 for every candidate**
+even with 3-token query overlap.
+
+**Not a bug in our code.** `rank_bm25`'s `BM25Okapi` computes
+
+    idf(t) = log(N - n + 0.5) - log(n + 0.5)
+
+for a term in `n` of `N` documents. Measured directly:
+
+| store size | term in 1 doc | idf |
+|---|---|---|
+| N=2 | n=1 | **0.0** |
+| N=2 | n=2 (e.g. "price") | **-0.071** |
+
+With N=2 every score collapses to 0, so `np.argsort` returns entries in
+**index order** -- i.e. retrieval is effectively arbitrary, not relevance
+ranked. `BM25Okapi` floors negative idf at `epsilon * average_idf`, but here
+average idf is itself negative (-0.0125), so the floor does not rescue it.
+
+### Why this matters for the experiment, not just the test
+
+Our stores start **empty** and grow across the 6 subtasks of a task. So every
+`*_bm25` cell spends its early steps retrieving from a store of a handful of
+entries, exactly the regime where idf is ~0 or negative and BM25 ranking is
+degenerate. The effect is worst for strategies that write **few, short
+entries** (`extracted`, `summarized`, `structured`) and mildest for `raw`,
+which writes one large entry per step but also grows slowly.
+
+This is a plausible partial contributor to two things we already observed:
+- the flat retrieval marginals (cosine 26.0 / bm25 25.4 / hybrid 25.0) -- if
+  bm25 is near-random for the first steps, it cannot differentiate itself;
+- `hybrid`'s failure to beat either parent, since half its candidate pool is
+  BM25 (`hybrid_reranker.py:66-71`) and that half is noise early on.
+
+### Status: DISCLOSE, do not "fix"
+
+Memory Probe uses the same `BM25Okapi` defaults, so changing the idf floor
+would break parity with the reference implementation and make our `bm25` arm
+non-comparable. Treat as a **property of the method at small store sizes** and
+report it, rather than patching it.
+
+### Open action -- quantify it
+
+We cannot currently measure store size per step: `MemoryStore.save_json` /
+`to_dict` have **zero callers** (docs/010 17.5), so store state never reaches
+disk. The counter-persistence work (docs/014 4) should also snapshot
+`store.size()` per step so the B2 run can report **what fraction of BM25
+retrievals occurred at N < 10**, turning this from an argument into a measured
+caveat. Cheap to add, and it strengthens the retrieval-marginal discussion.

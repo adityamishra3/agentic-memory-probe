@@ -80,7 +80,46 @@ class StructuredSchemaStrategy(BaseStrategy):
 
     def _add_record(self, record: dict) -> str:
         return self.store.add(
-            content=json.dumps(record, sort_keys=True),
+            content=self._render(record),
             strategy=self.name,
-            metadata={"schema": "shopping", **record},
+            metadata={
+                "schema": "shopping",
+                # The exact JSON is still available for structured inspection;
+                # it just no longer doubles as the retrieval surface.
+                "record_json": json.dumps(record, sort_keys=True),
+                **record,
+            },
         )
+
+    @staticmethod
+    def _render(record: dict) -> str:
+        """Render a record as plain, whitespace-separable text.
+
+        Why not json.dumps (the original behaviour): BM25 tokenises with
+        `entry.content.lower().split()` (src/retrieval/bm25_retriever.py:18),
+        so in JSON every content word arrives glued to a quote, comma or brace
+        -- `"item":` / `"wireless` / `mouse",` -- and a realistic record/query
+        pair scores ZERO token overlap, while the same content as plain text
+        overlaps on 3 tokens (docs/010 13.2). That made `structured_bm25`
+        measure a serialisation artefact rather than the strategy, and it also
+        degraded `structured_hybrid`, whose candidate pool is half BM25
+        (src/retrieval/hybrid_reranker.py:66-71).
+
+        Deliberately punctuation-free: any trailing comma or colon would be
+        glued to the adjacent word by the same `.split()` and re-introduce the
+        bug in miniature. Field names are kept as bare words so the record
+        stays self-describing for the reranker and the agent.
+        """
+        parts = [str(record.get("item", "")).strip()]
+        for field in ("price", "rating"):
+            value = record.get(field)
+            if value is not None and value != "":
+                parts.append(f"{field} {value}")
+        attrs = record.get("compatibility_attrs") or []
+        if isinstance(attrs, (list, tuple)):
+            attrs = [str(a).strip() for a in attrs if str(a).strip()]
+            if attrs:
+                parts.append("attributes " + " ".join(attrs))
+        elif str(attrs).strip():
+            parts.append("attributes " + str(attrs).strip())
+        return " ".join(p for p in parts if p)
