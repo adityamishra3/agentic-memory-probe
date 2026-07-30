@@ -48,7 +48,11 @@ uv run python scripts/generate_memoryarena_configs.py \
 echo "[split-lane $MEMORY_PORT] starting memory server on :$MEMORY_PORT and env server on :$ENV_PORT"
 # Tag carries the category subset too -- with a cell split across lanes, the
 # lane port alone no longer identifies which slice of work the cost belongs to.
+# Telemetry lands per-lane and APPENDS, so a relaunched lane never truncates
+# what an earlier attempt recorded -- the failure mode that made docs/010
+# 13.1's counters recoverable only by log-scraping (docs/014 4).
 MEMORYARENA_MEMORY_PORT="$MEMORY_PORT" \
+MEMORYARENA_TELEMETRY_PATH="${MEMORYARENA_TELEMETRY_DIR:-$HOME/telemetry}/lane_${MEMORY_PORT}_${SYSTEM}.jsonl" \
 LLM_USAGE_TAG="lane${MEMORY_PORT}:${SYSTEM}:${CATEGORIES}" \
   "$MEMORYARENA_PYTHON" scripts/serve_memory.py \
   > "/tmp/lane_${MEMORY_PORT}_memory_server.log" 2>&1 &
