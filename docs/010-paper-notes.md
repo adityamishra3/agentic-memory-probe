@@ -1838,3 +1838,41 @@ disk. The counter-persistence work (docs/014 4) should also snapshot
 `store.size()` per step so the B2 run can report **what fraction of BM25
 retrievals occurred at N < 10**, turning this from an argument into a measured
 caveat. Cheap to add, and it strengthens the retrieval-marginal discussion.
+
+### 20.7 "The other 7 cells had no issue" is an ASSUMPTION, not a measurement
+
+Raised 2026-07-31 and worth stating plainly, because it is the premise the
+whole two-batch question turns on.
+
+`raw` makes **no LLM call on the write path** (it chunks verbatim), so it is
+genuinely inert to the Azure guardrail change in §19. But `summarized` calls
+`_summarize` on every session, and `structured` calls its schema-extraction
+prompt -- **both went through the same content filter that was blocking
+`extracted`'s conflict resolution at 100%** (§13.1). Their handlers
+(`summarized_episodes.py`, `structured.py:77`) also degrade silently: they
+skip the session and return `[]`.
+
+We never measured their filter rate, because only the conflict-resolution path
+printed a counter. So the claim "only `extracted`/`hierarchical` were
+degraded" rests on *where we happened to have instrumentation*, not on
+evidence. The B2 telemetry (§19, docs/014 4) now records
+`content_filtered` for every strategy that has counters, which closes this for
+future runs but not retrospectively for B1.
+
+**Action:** before reporting, grep the surviving B1 lane logs for
+`[summarized:` and `[structured:` filter prints and record the counts (or
+their absence) explicitly. If B1 `summarized`/`structured_cosine` were also
+being filtered at a material rate, those cells are degraded too and the
+"7 clean cells" framing in §20.1 needs revising -- possibly widening the
+re-run. Do this while `/tmp/lane_*_memory_server.log` still exists; those
+logs truncate on relaunch and B2 has already started overwriting some.
+
+### 20.8 Bridge implementation note
+
+The bridge cannot simply re-run `raw_cosine`: `generate_memoryarena_configs.py`
+sets `output_dir = results/shopping/{memory_system_name}`
+(line ~144), so a naive re-run would **overwrite the B1 `raw_cosine` results
+we are keeping**. Either add an output-suffix option to the generator
+(`results/shopping/raw_cosine__bridge`) or archive-then-restore. Prefer the
+suffix -- archive/restore invites exactly the kind of manual-move mistake that
+would silently destroy a completed cell.
